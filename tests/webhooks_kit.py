@@ -12,12 +12,12 @@ from sqlalchemy import update
 
 from specivo_speech.core.secrets import SecretBox
 from specivo_speech.core.settings import Settings
+from specivo_speech.net.egress import EgressPolicy
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.tables import webhook_deliveries, webhook_endpoints
 from specivo_speech.store.types import utcnow
 from specivo_speech.webhooks.dispatch import DeliveryConfig
-from specivo_speech.webhooks.egress import EgressPolicy
 from tests.conftest import TEST_SECRET_KEY, auth_headers, get_test_settings
 
 LOOPBACK = EgressPolicy(allow=(ipaddress.ip_network("127.0.0.0/8"),), http_loopback=True)

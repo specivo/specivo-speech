@@ -4,6 +4,8 @@ The one process of a deployment that makes outbound calls and deletes by time:
 
 - **webhook delivery** (``webhooks.dispatch``; off with ``WEBHOOK_DELIVERY_ENABLED=false``,
   or when ``SPEECH_SECRET_KEY`` is not set);
+- **fetch by URL** (``housekeeper.url_fetch``, added in 0.4.0; on with ``URL_FETCH_ENABLED``
+  and ``SPEECH_SECRET_KEY``);
 - the **retention sweep** (``housekeeper.retention``: expiry, receipts, idempotency keys,
   old deliveries, tenant purges) every ``HOUSEKEEPER_SWEEP_SECS``;
 - the **blob sweep** (``blob.sweep``: orphaned blobs) every ``BLOB_SWEEP_SECS``;
@@ -11,8 +13,9 @@ The one process of a deployment that makes outbound calls and deletes by time:
   (``housekeeper.gauges``), read with its heartbeat every 15 seconds.
 
 It loads no model and runs no job; it needs the database, the blob store and (for
-webhooks) a way out to the receivers. Run one or more: each sweep holds an advisory lock
-per run (one housekeeper sweeps per interval), and the delivery claims are leased.
+webhooks) a way out to the receivers. Run one or more: each sweep run holds a lease
+(``store.leases``: one housekeeper sweeps per interval, also through a transaction pooler),
+and the delivery claims are leased.
 Lease recovery of jobs stays in the daemons, so jobs come back without a housekeeper.
 
 Like the daemons it registers a row in ``workers`` (``kind = housekeeper``) and keeps
@@ -35,6 +38,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from specivo_speech.core import logs, observability
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import HousekeeperSettings
@@ -77,8 +81,7 @@ def main() -> None:
 
 
 def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
-    """Start, serve until ``stop`` is set, stop."""
-    from specivo_speech.blob.factory import open_store
+    """Start, serve until ``stop`` is set, stop: ``serve`` as the whole process."""
     from specivo_speech.store.engine import dispose_sync
     from specivo_speech.store.migrate import wait_for_schema
 
@@ -91,22 +94,46 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
     worker_id = _register()
     observability.HEARTBEATS.beat()
     observed = observability.start("housekeeper", settings, observability.HEARTBEATS.ready)
-    gauges = QueueGauges()
+    try:
+        _loops(settings, worker_id, stop)
+    finally:
+        observability.HEARTBEATS.stopped()
+        observed.stop()
+        dispose_sync()
+    log.info("Housekeeper stopped")
+
+
+def serve(settings: HousekeeperSettings, stop: threading.Event) -> None:
+    """The housekeeper's loops until ``stop`` is set, inside a process that has prepared the
+    database, its metrics and its logs (the local profile)."""
+    _loops(settings, _register(), stop)
+
+
+def _loops(settings: HousekeeperSettings, worker_id: uuid.UUID, stop: threading.Event) -> None:
+    from specivo_speech.blob.factory import open_store
+
+    gauges = QueueGauges(settings.inference_pool_names())
     running: list[Any] = []
     try:
+        delivery = delivery_config(settings)
+        fetching = url_fetch_config(settings)
+        prime_metrics(webhooks=delivery is not None, url_fetch=fetching is not None)  # before any loop counts
         loops = [
             loop
             for loop in (
-                _retention_sweep(settings, open_store(settings), lambda ok: _set_state(worker_id, _HEALTH[ok])),
-                _blob_sweep(settings, open_store(settings)),
+                _retention_sweep(
+                    settings, open_store(settings), lambda ok: _set_state(worker_id, _HEALTH[ok]), str(worker_id)
+                ),
+                _blob_sweep(settings, open_store(settings), str(worker_id)),
             )
             if loop is not None
         ]
         for loop in loops:
             running.append(loop.start())
-        webhooks = webhook_loop(settings)
-        if webhooks is not None:
-            running.append(webhooks)
+        if delivery is not None:
+            running.append(webhook_loop(delivery))
+        if fetching is not None:
+            running.append(url_fetch_loop(fetching, open_store(settings)))
         _set_state(worker_id, "idle")
         gauges.refresh()
         while not stop.wait(HEARTBEAT_SECS):
@@ -115,16 +142,30 @@ def run(settings: HousekeeperSettings, stop: threading.Event) -> None:
     finally:
         _stop_all(running)
         _set_state(worker_id, "stopped")
-        observability.HEARTBEATS.stopped()
-        observed.stop()
-        dispose_sync()
-    log.info("Housekeeper stopped")
 
 
 # The worker row's state after a retention run: ``error`` while steps fail (the store or
 # the database is unreachable), so ``GET /v1/admin/status`` shows a housekeeper that
 # keeps its heartbeat but deletes nothing.
 _HEALTH = {True: "idle", False: "error"}
+
+
+def prime_metrics(*, webhooks: bool, url_fetch: bool = False) -> None:
+    """The series this process exports, at 0 before its first run (``core.metrics.prime``):
+    the retention sweep's deletions, the webhooks of suspended tenants and, with delivery on,
+    the webhook attempts; with fetch by URL on, the fetch attempts."""
+    from specivo_speech.housekeeper import gauges, retention
+
+    retention.prime_metrics()
+    gauges.prime_metrics()
+    if url_fetch:
+        from specivo_speech.housekeeper import url_fetch as fetching
+
+        fetching.prime_metrics()
+    if webhooks:
+        from specivo_speech.webhooks import dispatch
+
+        dispatch.prime_metrics()
 
 
 def _stop_all(running: list[Any]) -> None:
@@ -161,7 +202,7 @@ def _set_state(worker_id: uuid.UUID, state: str) -> None:
         with begin() as conn:
             workers.update_state(conn, worker_id, state=state)
     except Exception as exc:
-        log.warning("Could not mark the housekeeper %s: %s", state, str(exc).strip()[:200])
+        log.warning("Could not mark the housekeeper %s: %s", state, safe_error(exc))
 
 
 def _heartbeat(worker_id: uuid.UUID) -> None:
@@ -173,16 +214,20 @@ def _heartbeat(worker_id: uuid.UUID) -> None:
             workers.heartbeat(conn, worker_id)
         observability.HEARTBEATS.beat()
     except Exception as exc:
-        log.warning("Heartbeat failed: %s", str(exc).strip()[:200])
+        log.warning("Heartbeat failed: %s", safe_error(exc))
 
 
-def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Callable[[bool], None] | None = None) -> Any:
+def _retention_sweep(
+    settings: HousekeeperSettings,
+    store: Any,
+    on_result: Callable[[bool], None] | None = None,
+    holder: str | None = None,
+) -> Any:
     """The retention sweep loop (not started); ``on_result`` learns after each run
-    whether every step succeeded."""
+    whether every step succeeded. ``holder`` names this housekeeper in its lease."""
     from specivo_speech.blob.sweep import SweepLoop
     from specivo_speech.housekeeper.retention import RetentionSweeper, WebhookRetention
-    from specivo_speech.store.engine import sync_engine
-    from specivo_speech.store.locks import RETENTION_LOCK, SessionLock
+    from specivo_speech.store.leases import RETENTION_SWEEP, RunLease
 
     sweeper = RetentionSweeper(
         store,
@@ -194,20 +239,22 @@ def _retention_sweep(settings: HousekeeperSettings, store: Any, on_result: Calla
             expiring_notice_secs=settings.webhook_file_expiring_hours * 3600,
         ),
     )
+    sweeper.fetch_max_age_secs = url_fetch_max_age(settings)
     sweeper.on_result = on_result
     every = settings.housekeeper_sweep_secs
     return SweepLoop(
         sweeper,
         every,
         first_after_secs=min(FIRST_SWEEP_SECS, every),
-        lock=SessionLock(RETENTION_LOCK, sync_engine),
+        lease=RunLease.for_run(RETENTION_SWEEP, settings.housekeeper_sweep_max_secs, holder),
         name="retention-sweep",
     )
 
 
-def _blob_sweep(settings: HousekeeperSettings, store: Any) -> Any:
+def _blob_sweep(settings: HousekeeperSettings, store: Any, holder: str | None = None) -> Any:
     """The blob sweep loop (not started), or None when ``BLOB_SWEEP_SECS`` is 0."""
     from specivo_speech.blob.sweep import BlobSweeper, SweepLoop
+    from specivo_speech.store.leases import BLOB_SWEEP, RunLease
 
     if settings.blob_sweep_secs <= 0:
         return None
@@ -218,21 +265,54 @@ def _blob_sweep(settings: HousekeeperSettings, store: Any) -> Any:
         max_secs=settings.blob_sweep_max_secs,
     )
     return SweepLoop(
-        sweeper, settings.blob_sweep_secs, first_after_secs=min(FIRST_SWEEP_SECS, settings.blob_sweep_secs)
+        sweeper,
+        settings.blob_sweep_secs,
+        first_after_secs=min(FIRST_SWEEP_SECS, settings.blob_sweep_secs),
+        lease=RunLease.for_run(BLOB_SWEEP, settings.blob_sweep_max_secs, holder),
     )
 
 
-def webhook_loop(settings: HousekeeperSettings) -> Any:
-    """The webhook loop, started (``webhooks.dispatch``), unless
-    WEBHOOK_DELIVERY_ENABLED=false or SPEECH_SECRET_KEY is not set (it could sign
-    nothing: it leaves the deliveries pending instead of spending their attempts)."""
+def delivery_config(settings: HousekeeperSettings) -> Any:
+    """The webhook delivery's configuration, or None when it is off:
+    WEBHOOK_DELIVERY_ENABLED=false, or SPEECH_SECRET_KEY not set (it could sign nothing:
+    it leaves the deliveries pending instead of spending their attempts)."""
     if not settings.webhook_delivery_enabled:
         log.info("Webhook delivery is off (WEBHOOK_DELIVERY_ENABLED=false)")
         return None
-    from specivo_speech.webhooks.dispatch import DeliveryConfig, Dispatcher
+    from specivo_speech.webhooks.dispatch import DeliveryConfig
 
     config = DeliveryConfig.from_settings(settings)
     if config.box is None:
         log.warning("Webhook delivery is off: SPEECH_SECRET_KEY is not set")
         return None
+    return config
+
+
+def webhook_loop(config: Any) -> Any:
+    """The webhook loop of ``config``, started (``webhooks.dispatch``)."""
+    from specivo_speech.webhooks.dispatch import Dispatcher
+
     return Dispatcher(config).start()
+
+
+def url_fetch_config(settings: HousekeeperSettings) -> Any:
+    """The fetch-by-URL loop's configuration, or None when it is off (``URL_FETCH_ENABLED``
+    false, or no ``SPEECH_SECRET_KEY``)."""
+    from specivo_speech.housekeeper.url_fetch import fetch_config
+
+    return fetch_config(settings)
+
+
+def url_fetch_loop(config: Any, store: Any) -> Any:
+    """The fetch-by-URL loop of ``config``, started (``housekeeper.url_fetch``)."""
+    from specivo_speech.housekeeper.url_fetch import Fetcher
+
+    return Fetcher(config, store).start()
+
+
+def url_fetch_max_age(settings: HousekeeperSettings) -> float:
+    """How long the retention sweep lets a fetch by URL stay pending (it runs whether or not
+    the fetch loop does)."""
+    from specivo_speech.housekeeper.url_fetch import max_age_secs
+
+    return max_age_secs(settings)

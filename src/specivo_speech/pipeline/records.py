@@ -29,6 +29,11 @@ class StageRecord:
     reason: str | None = None
     model: str | None = None
     library: str | None = None
+    # ``remote`` when an adapter of the stage calls a vendor (added in 0.4.0), with the
+    # vendor key and the credential's region; None: local.
+    location: str | None = None
+    vendor: str | None = None
+    region: str | None = None
     tries: int = 0
     duration_ms: int | None = None
     progress: float | None = None

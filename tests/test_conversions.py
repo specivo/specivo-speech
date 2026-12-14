@@ -97,6 +97,82 @@ async def _video_file(client: AsyncClient, tmp_path: Path, secs: float = 2.0) ->
     )
 
 
+# -- the storage the outputs take, once the input is probed ------------------------------------------
+
+
+def _quiet_opus(path: Path, secs: int) -> bytes:
+    """Low bit rate: far longer than its size says at ``ADMISSION_AUDIO_KBPS``."""
+    source = f"anoisesrc=r=48000:a=0.1:d={secs}"
+    codec = ("-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-f", "ogg")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, *codec, str(path)], check=True)
+    return path.read_bytes()
+
+
+def _stored_job(tenant: Tenant, job_id: str):
+    with begin(tenant.context) as conn:
+        job = jobs.get(conn, tenant.context, uuid.UUID(job_id))
+    assert job is not None
+    return job
+
+
+@pytest.mark.parametrize("limit", ["none", "tenant", "deployment"])
+async def test_the_probe_corrects_what_the_job_reserves(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch, limit: str
+) -> None:
+    """A minute of Opus at 24 kbit/s: the submit takes it for some 11 seconds. With the real
+    length it fits in the quota or not, and then nothing is written."""
+    from specivo_speech.store.repos import tenants
+    from specivo_speech.workers import conversion_job
+
+    store = helpers.store_of(test_settings)
+    source = await upload(client, _quiet_opus(tmp_path / "a.ogg", 60), part_name="a.ogg")
+    job_id = (await _convert(client, source["id"], preset="archive")).json()["id"]
+    submitted = _stored_job(north, job_id).reserved_bytes
+    assert submitted is not None and submitted < 3_000_000
+    policy = MediaPolicy(threads=1, tenant_storage_gb=0.005 if limit == "deployment" else 0)
+    if limit == "tenant":
+        with begin() as conn:
+            tenants.set_quota(conn, north.id, "storage_gb", 0.005)
+    seen: list[int | None] = []
+    store_all = conversion_job._store_all
+
+    def watched(*args: Any):  # runs only once the tools have written
+        seen.append(_stored_job(north, job_id).reserved_bytes)
+        return store_all(*args)
+
+    monkeypatch.setattr(conversion_job, "_store_all", watched)
+    worker = _worker(store)
+    worker.media_policy = policy
+    assert worker.round(threading.Event())
+    job = _stored_job(north, job_id)
+    media = (await _file(client, source["id"]))["media"]
+    assert media["duration_ms"] == pytest.approx(60_000, abs=100)  # kept, also by a refused job
+    if limit == "none":
+        assert job.status == "succeeded" and seen == [pytest.approx(60 * 48_000 * 3, rel=0.02)]
+        return
+    assert job.status == "failed" and seen == []
+    assert job.error is not None and job.error["code"] == "quota_exceeded"
+    assert len(_file_keys(store, north)) == 1  # the upload
+    with begin() as conn:
+        tenants.set_quota(conn, north.id, "storage_gb", 0.005)
+    again = error(await _convert(client, source["id"], preset="archive"), 413)
+    assert again["details"]["quota"] == "storage_gb" and again["retryable"] is False
+
+
+async def test_a_job_that_needs_less_than_it_reserved_is_never_refused(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+) -> None:
+    """The quota was lowered after the submit."""
+    from specivo_speech.store.repos import tenants
+
+    source = await upload(client, media_samples.tone(tmp_path / "a.wav", secs=2).read_bytes())
+    job_id = (await _convert(client, source["id"], preset="archive")).json()["id"]
+    with begin() as conn:
+        tenants.set_quota(conn, north.id, "storage_gb", 0.000001)
+    assert _worker(helpers.store_of(test_settings)).round(threading.Event())
+    assert _stored_job(north, job_id).status == "succeeded"
+
+
 # -- the done condition: a video in, a verified playback copy out ----------------------------------
 
 
@@ -117,6 +193,7 @@ async def test_a_video_goes_in_and_a_verified_playback_copy_comes_out(
     )
     assert job["request"]["conversion"] == {
         "preset": "playback",
+        "format": None,
         "container": "webm",
         "channels": "mono",
         "loudness": "speech",
@@ -558,6 +635,7 @@ async def test_a_stored_request_the_worker_cannot_run_fails_at_once(
                     }
                 },
                 input_file_id=uuid.UUID(source["id"]),
+                trace_parent=None,
             ),
         )
     assert _worker(store).round(threading.Event())
@@ -617,6 +695,29 @@ async def test_a_preset_the_media_workers_cannot_write_is_refused_at_submit(clie
     found = error(await _convert(client, source["id"], preset="playback"), 422)
     assert (found["code"], found["details"]) == ("preset_unavailable", {"preset": "playback"})
     assert (await _convert(client, source["id"], preset="playback-aac")).status_code == 202
+
+
+async def test_a_container_the_media_workers_cannot_write_is_refused_at_submit(
+    client: AsyncClient, test_settings
+) -> None:
+    from tests.conftest import operator_headers
+
+    store = helpers.store_of(test_settings)
+    source = await upload(client)
+    _worker(store, encoders=["aac", "flac", "libopus"])  # also a worker that never looked for muxers
+    assert set((await _presets(client)).values()) == {"available"}
+    _worker(store, encoders=["-webm", "aac", "flac", "libopus"])
+    assert await _presets(client) == {
+        "playback": "unavailable",  # in its default container
+        "playback-aac": "available",
+        "recognition": "available",
+        "archive": "available",
+    }
+    found = error(await _convert(client, source["id"], preset="playback"), 422)
+    assert (found["code"], found["details"]) == ("preset_unavailable", {"preset": "playback"})
+    assert (await _convert(client, source["id"], preset="playback", container="ogg")).status_code == 202
+    status = (await client.get("/v1/admin/status", headers=operator_headers())).json()
+    assert {tuple(w["encoders"]) for w in status["workers"] if w["encoders"]} == {("aac", "flac", "libopus")}
 
 
 async def test_a_queued_job_whose_encoder_is_missing_fails_without_blaming_the_file(

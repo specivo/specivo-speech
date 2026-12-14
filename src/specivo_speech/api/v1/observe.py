@@ -12,7 +12,7 @@ and realtime worker alike):
   (``unmatched`` for a path no route has), method and status.
 
 The route is the template (``/v1/jobs/{job_id}``), never the path, so no id becomes a
-label.
+label. ``prime(app)`` creates the series of every route at 0 at the start (``core.metrics``).
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
+from fastapi import FastAPI
+from fastapi.routing import iter_route_contexts
 from starlette.types import Scope
 
 from specivo_speech.core import logs, metrics, tracing
@@ -66,7 +68,7 @@ def observed(scope: Scope, request_id: str) -> Generator[Exchange]:
     parent = tracing.valid_traceparent(header(scope, b"traceparent"))
     trace_token = tracing.with_incoming(parent)
     try:
-        with tracing.span(f"HTTP {method}", parent=parent, server=True) as span:
+        with tracing.span(f"HTTP {method}", parent=parent, kind="server") as span:
             span.set("http.request.method", method)
             span.set("request.id", request_id)
             try:
@@ -81,3 +83,29 @@ def observed(scope: Scope, request_id: str) -> Generator[Exchange]:
     finally:
         tracing.reset_incoming(trace_token)
         logs.reset_request_id(rid_token)
+
+
+def _statuses(route: object) -> tuple[list[str], list[str]]:
+    """(every status, the success statuses) a route documents: its ``responses`` and its
+    own status code (200 when it declares none)."""
+    own = getattr(route, "status_code", None) or 200
+    documented = {int(code) for code in getattr(route, "responses", None) or {} if str(code).isdigit()}
+    every = sorted(documented | {own})
+    return [str(s) for s in every], [str(s) for s in every if s < 400]
+
+
+def prime(app: FastAPI) -> None:
+    """``speech_http_requests_total`` of every route, method and documented status at 0,
+    and ``speech_http_request_seconds`` of its success statuses (an error's latency is
+    rarely graphed; each histogram series is 16 lines of the scrape). ``unmatched`` and
+    statuses a route does not document appear with their first request."""
+    counted: list[tuple[str, str, str]] = []
+    timed: list[tuple[str, str, str]] = []
+    for context in iter_route_contexts(app.routes):
+        template = metrics.label(context.path_format)
+        every, success = _statuses(context.original_route)
+        for method in sorted(set(context.methods or ()) & _METHODS):
+            counted += [(template, method, status) for status in every]
+            timed += [(template, method, status) for status in success]
+    metrics.prime(metrics.HTTP_REQUESTS, counted)
+    metrics.prime(metrics.HTTP_SECONDS, timed)

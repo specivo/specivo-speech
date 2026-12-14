@@ -6,6 +6,8 @@ from __future__ import annotations
 import builtins
 import json
 import logging
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -15,13 +17,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from httpx import AsyncClient
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from prometheus_client.parser import text_string_to_metric_families
 
 from specivo_speech.api import rate_limit
+from specivo_speech.api.v1.http import SpeechAPI
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.blob.local import LocalBlobStore
 from specivo_speech.core import keys, logs, metrics, observability, probe_server, tracing
@@ -213,6 +218,57 @@ def test_a_bad_log_setting_stops_the_start() -> None:
         DaemonSettings(LOG_FORMAT="xml")  # ty: ignore[invalid-argument-type]
 
 
+# -- the process name ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("worker_pools", "name"),
+    [
+        ("media", "media"),
+        ("inference", "daemon"),
+        ("gpu", "daemon"),
+        ("gpu,cpu", "daemon"),
+        ("inference,media", "daemon+media"),
+        ("media,gpu", "daemon+media"),
+    ],
+)
+def test_a_worker_is_named_after_its_pools(monkeypatch: pytest.MonkeyPatch, worker_pools: str, name: str) -> None:
+    """The same name in the log lines, ``speech_build_info`` and the spans' service name."""
+    from specivo_speech.workers import daemon_main
+
+    monkeypatch.setenv("WORKER_POOLS", worker_pools)
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    services: list[str] = []
+    logged: list[str] = []
+
+    def run() -> None:
+        handler = next(h for h in root.handlers if h not in before)
+        logged.append(json.loads(handler.format(_record()))["process"])
+
+    monkeypatch.setattr(daemon_main, "_run", run)
+    monkeypatch.setattr(tracing, "setup", lambda process, settings: services.append(process))
+    monkeypatch.setattr(daemon_main, "serve", lambda *args: (False, 0))
+    monkeypatch.setattr(daemon_main, "mark_stopped", lambda worker_id: None)
+    monkeypatch.setattr(daemon_main, "prime_metrics", lambda pools, manager: None)
+    monkeypatch.setattr("specivo_speech.store.engine.dispose_sync", lambda: None)
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    metrics.BUILD_INFO.clear()
+    try:
+        daemon_main.main()
+        settings = DaemonSettings()
+        config = QueueConfig.from_settings(settings)
+        daemon_main._serve(settings, daemon_main.Registered(uuid.uuid4(), config, None, None))
+        ((sample,),) = [family.samples for family in metrics.BUILD_INFO.collect()]
+    finally:
+        metrics.BUILD_INFO.clear()
+        for handler in [h for h in root.handlers if h not in before]:
+            root.removeHandler(handler)
+        root.setLevel(level)
+    assert (logged, services, sample.labels["process"]) == ([name], [name], name)
+    assert metrics.label(name) == name
+
+
 # -- tracing ---------------------------------------------------------------------------
 
 
@@ -314,8 +370,8 @@ async def test_rate_limit_refusals_count_by_limit(client: AsyncClient, north: Te
     before = _value("speech_rate_limit_refusals_total", limit="key")
     headers = {"Authorization": f"Bearer {limited}"}
     statuses = [(await client.get("/v1/jobs", headers=headers)).status_code for _ in range(3)]
-    assert 429 in statuses
-    assert _value("speech_rate_limit_refusals_total", limit="key") > before
+    assert statuses == [200, 429, 429]  # the second refusal comes without a key lookup
+    assert _value("speech_rate_limit_refusals_total", limit="key") == before + 2
     rate_limit.clear()
 
 
@@ -340,11 +396,7 @@ async def test_a_job_keeps_the_clients_traceparent(client: AsyncClient, north: T
 def test_with_tracing_the_jobs_spans_continue_its_stored_traceparent(
     north: Tenant, blobs: BlobStore, spans: InMemorySpanExporter
 ) -> None:
-    token = tracing.with_incoming(TRACEPARENT)
-    try:
-        job_id = _submit(north, blobs)  # created inside a request's trace
-    finally:
-        tracing.reset_incoming(token)
+    job_id = _submit(north, blobs, trace_parent=TRACEPARENT)
     with begin() as conn:
         job = jobs.get(conn, north.context, job_id)
     assert job is not None and job.trace_parent == TRACEPARENT
@@ -358,7 +410,104 @@ def test_with_tracing_the_jobs_spans_continue_its_stored_traceparent(
     assert stages and all(s.parent is not None and s.parent.span_id == job_span.context.span_id for s in stages)
 
 
+_CREATES: dict[str, dict[str, Any]] = {
+    "transcription": {"url": "/v1/transcriptions"},
+    "multipart": {"url": "/v1/transcriptions"},
+    "conversion": {"url": "/v1/conversions", "json": {"preset": "archive"}},
+    "edit": {"url": "/v1/edits", "json": {"operations": [{"start_ms": 0, "end_ms": 10}]}},
+}
+
+
+@pytest.mark.parametrize("create", sorted(_CREATES))
+async def test_submitted_jobs_count_once_committed_and_never_for_a_replay(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, create: str
+) -> None:
+    kind = "transcription" if create == "multipart" else create
+
+    def submitted() -> float:
+        return _value("speech_jobs_submitted_total", type=kind, pool="media")
+
+    spec = _CREATES[create]
+    files = {"file": ("a.wav", v1.CONTENT, "audio/wav")} if create == "multipart" else None
+    body = None if files else {"file_id": (await v1.upload(client))["id"], **spec.get("json", {})}
+    headers = {**auth_headers(), "Idempotency-Key": "count-once"}
+    before = submitted()
+    for _ in range(2):  # the second is the first one's answer again
+        resp = await client.post(spec["url"], json=body, files=files, headers=headers)
+        assert resp.status_code == 202, resp.text
+    assert submitted() == before + 1
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("after the job's row, before the commit")
+
+    monkeypatch.setattr(job_events, "add", broken)
+    with pytest.raises(RuntimeError):
+        await client.post(spec["url"], json=body, files=files, headers=auth_headers())
+    assert submitted() == before + 1
+
+
+async def test_fastapis_own_telemetry_stays_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its spans would carry the path and the query string (``client_ref``): with an SDK
+    provider set for the whole process, a request gives a span on a plain app and none on ours."""
+    exporter, provider = InMemorySpanExporter(), TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "_TRACER_PROVIDER", provider)
+    monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
+
+    async def spans_of(app: FastAPI) -> int:
+        exporter.clear()
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            await c.get("/nothing?client_ref=x")
+        return len(exporter.get_finished_spans())
+
+    assert await spans_of(FastAPI()) > 0
+    assert await spans_of(SpeechAPI()) == 0
+
+
+def test_every_image_is_built_with_the_otel_extra() -> None:
+    dockerfile = (Path(__file__).parent.parent / "Dockerfile").read_text(encoding="utf-8")
+    installs = [c for c in dockerfile.replace("\\\n", " ").splitlines() if "uv sync" in c and "--extra" in c]
+    assert len(installs) == 6 and all("--extra otel" in c for c in installs)
+
+
+def test_with_tracing_off_no_sdk_or_exporter_is_imported() -> None:
+    """Every image has the ``otel`` extra: off, it costs no import."""
+    code = (
+        "import sys; from specivo_speech.core import tracing; "
+        "from specivo_speech.core.settings_observability import ObservabilitySettings as S; "
+        "assert tracing.setup('api', S(OTEL_ENABLED=False)) is False\n"
+        "with tracing.span('job'): pass\n"
+        "print([m for m in sys.modules if m.startswith('opentelemetry')])"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
+    assert done.stdout.strip() == "[]"
+
+
 # -- the workers -----------------------------------------------------------------------
+
+
+def test_a_finishing_transaction_rolled_back_counts_no_audio(
+    north: Tenant, blobs: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def seconds() -> float:
+        name = "speech_audio_seconds_processed_total"
+        return sum(s.value for m in metrics.REGISTRY.collect() for s in m.samples if s.name == name)
+
+    _submit(north, blobs, max_attempts=1)
+    before, add = seconds(), job_events.add
+
+    def broken(conn: Any, tenant: Any, job_id: Any, kind: str, *args: Any, **kwargs: Any) -> Any:
+        if kind == "succeeded":  # written after the usage record
+            raise RuntimeError("before the commit")
+        return add(conn, tenant, job_id, kind, *args, **kwargs)
+
+    monkeypatch.setattr(job_events, "add", broken)
+    _worker(blobs).round(threading.Event())
+    assert seconds() == before
+    monkeypatch.setattr(job_events, "add", add)
+    _submit(north, blobs)
+    _worker(blobs).round(threading.Event())
+    assert seconds() > before
 
 
 def test_a_job_leaves_its_wait_stage_speed_and_end_in_the_metrics(north: Tenant, blobs: BlobStore) -> None:
@@ -455,3 +604,36 @@ async def test_recognize_calls_count_by_model_and_outcome(db, north: Tenant) -> 
         assert (await c.get("/metrics", headers=_h(operator))).status_code == 403
     assert _value("speech_recognize_requests_total", model="gigaam-v4-ctc", code="ok") == before + 1
     assert _value("speech_recognize_wait_seconds_count", model="gigaam-v4-ctc") >= 1
+
+
+def test_an_empty_otel_variable_is_removed_so_the_sdk_sees_it_unset() -> None:
+    from specivo_speech.core import observability
+
+    environ = {"OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_SERVICE_NAME": "speech", "LOG_LEVEL": ""}
+    observability.drop_empty_otel_variables(environ)
+    assert environ == {"OTEL_SERVICE_NAME": "speech", "LOG_LEVEL": ""}
+
+
+def test_start_removes_an_empty_otel_variable_before_the_sdk_is_set_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``observability.start`` scrubs the empty OTEL_* variables before anything reads them."""
+    import os
+    from types import SimpleNamespace
+
+    from specivo_speech.core import observability as observability_module
+
+    seen: dict[str, bool] = {}
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+    monkeypatch.setattr(observability_module.metrics, "configure", lambda **kwargs: None)
+    monkeypatch.setattr(observability_module.metrics, "started", lambda process, version: None)
+
+    def tracing_setup(process: str, settings: object) -> None:
+        seen["endpoint_present"] = "OTEL_EXPORTER_OTLP_ENDPOINT" in os.environ
+
+    monkeypatch.setattr(observability_module.tracing, "setup", tracing_setup)
+    monkeypatch.setattr(
+        observability_module.probe_server, "start", lambda host, port, ready: SimpleNamespace(stop=lambda: None)
+    )
+    # Only the three attributes start() reads: a stand-in for the settings object.
+    settings = SimpleNamespace(metrics_tenant_label=False, metrics_host="127.0.0.1", metrics_port=0)
+    observability_module.start("test", settings)  # ty: ignore[invalid-argument-type]
+    assert seen == {"endpoint_present": False}

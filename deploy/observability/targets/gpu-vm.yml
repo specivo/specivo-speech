@@ -1,0 +1,12 @@
+# Targets of deploy/gpu-vm/compose.yml (no realtime worker): the probe port (9400)
+# of each service, reached over its own metrics network (profiles/gpu-vm.yml).
+# With IDLE_EXIT_AFTER_SECS the daemon is down while it is stopped: silence
+# SpeechProcessDown for it, or remove it here.
+- targets: ["api:9400"]
+  labels: {service: api}
+- targets: ["daemon:9400"]
+  labels: {service: daemon}
+- targets: ["media:9400"]
+  labels: {service: media}
+- targets: ["housekeeper:9400"]
+  labels: {service: housekeeper}

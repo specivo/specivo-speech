@@ -7,6 +7,7 @@ import logging
 import time
 import uuid
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -22,15 +23,16 @@ from specivo_speech.api.v1.schemas.admin import (
     PoolStatus,
     WorkerStatus,
 )
-from specivo_speech.api.v1.services.capabilities import LIVE_WORKER_SECS
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import pools
+from specivo_speech.core.conversions import encoders_only
 from specivo_speech.core.release import release_version
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin, ping
 from specivo_speech.store.repos import clock, jobs, workers
+from specivo_speech.store.repos.workers import LIVE_WORKER_SECS
 from specivo_speech.store.rows import WorkerRow
 
 log = logging.getLogger("api.status")
@@ -107,10 +109,12 @@ async def _blob_store_health(kind: str, store: BlobStore) -> BlobStoreHealth:
     return BlobStoreHealth(kind=kind, status="ok", latency_ms=_ms_since(started))
 
 
-def _pools(load: dict[str, jobs.PoolLoad], live: list[WorkerRow], now: datetime) -> list[PoolStatus]:
+def _pools(
+    load: dict[str, jobs.PoolLoad], live: list[WorkerRow], now: datetime, configured: Sequence[str] = ()
+) -> list[PoolStatus]:
     claimers = Counter(name for w in live for name in w.pools)
     fixed = [pools.MEDIA, pools.INFERENCE]
-    names = fixed + sorted((set(load) | set(claimers)) - set(fixed))
+    names = fixed + sorted((set(load) | set(claimers) | set(configured)) - set(fixed))
     empty = jobs.PoolLoad()
     return [
         PoolStatus(
@@ -138,7 +142,7 @@ def _worker(row: WorkerRow) -> WorkerStatus:
         current_job_id=row.current_job_id,
         started_at=row.started_at,
         heartbeat_at=row.heartbeat_at,
-        encoders=list(row.encoders) if row.encoders is not None else None,
+        encoders=encoders_only(row.encoders) if row.encoders is not None else None,
     )
 
 
@@ -150,6 +154,6 @@ async def admin_status(settings: Settings, store: BlobStore) -> AdminStatus:
         version=release_version(),
         database=read.health,
         blob_store=blob_store,
-        pools=_pools(read.load, read.live, read.now),
+        pools=_pools(read.load, read.live, read.now, settings.inference_pool_names()),
         workers=[_worker(w) for w in read.live],
     )

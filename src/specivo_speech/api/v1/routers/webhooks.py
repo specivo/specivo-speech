@@ -20,8 +20,9 @@ from specivo_speech.api.v1.schemas.webhooks import (
     WebhookEndpointWithSecret,
     WebhookSecretRotation,
 )
-from specivo_speech.api.v1.security import WebhookAdmin, WebhookSender
+from specivo_speech.api.v1.security import WebhookAdmin
 from specivo_speech.api.v1.services import webhooks
+from specivo_speech.api.v1.services.webhook_sends import Sends
 from specivo_speech.api.v1.settings import ApiSettings
 
 endpoints = APIRouter(prefix="/webhook-endpoints", tags=["webhooks"])
@@ -47,7 +48,7 @@ def _json(model: WebhookEndpointWithSecret | WebhookDelivery, status_code: int, 
     summary="Register a webhook endpoint",
     **route(
         scope=WEBHOOKS,
-        errors={400: (), 409: ("webhook_endpoint_limit",), 422: ("invalid_params",), **_UNAVAILABLE},
+        errors={400: (), 409: ("webhook_endpoint_limit",), 413: (), 422: ("invalid_params",), **_UNAVAILABLE},
         extra_responses={
             201: {"description": "The endpoint and its secret (shown once).", "headers": _ENDPOINT_LOCATION}
         },
@@ -82,7 +83,7 @@ async def get_endpoint(principal: WebhookAdmin, endpoint_id: uuid.UUID) -> Webho
     "/{endpoint_id}",
     response_model=WebhookEndpoint,
     summary="Change a webhook endpoint",
-    **route(scope=WEBHOOKS, errors={400: (), 404: (), 422: ("invalid_params",)}),
+    **route(scope=WEBHOOKS, errors={400: (), 404: (), 413: (), 422: ("invalid_params",)}),
 )
 async def update_endpoint(
     principal: WebhookAdmin, settings: ApiSettings, endpoint_id: uuid.UUID, body: WebhookEndpointUpdate
@@ -110,7 +111,7 @@ async def delete_endpoint(principal: WebhookAdmin, endpoint_id: uuid.UUID) -> Re
     "/{endpoint_id}/rotate-secret",
     response_model=WebhookEndpointWithSecret,
     summary="Rotate the signing secret",
-    **route(scope=WEBHOOKS, errors={400: (), 404: (), 422: (), **_UNAVAILABLE}),
+    **route(scope=WEBHOOKS, errors={400: (), 404: (), 413: (), 422: (), **_UNAVAILABLE}),
 )
 async def rotate_secret(
     principal: WebhookAdmin,
@@ -149,12 +150,13 @@ async def revoke_previous_secret(principal: WebhookAdmin, endpoint_id: uuid.UUID
         extra_responses={202: {"description": "The ping's delivery, `pending`.", "headers": _DELIVERY_LOCATION}},
     ),
 )
-async def test_endpoint(principal: WebhookSender, endpoint_id: uuid.UUID) -> JSONResponse:
+async def test_endpoint(principal: WebhookAdmin, limit: Sends, endpoint_id: uuid.UUID) -> JSONResponse:
     """Queue a `ping` event to this endpoint (signed like every event); follow the delivery to see
     the receiver's answer. `test` and `redeliver` together are limited per tenant (the deployment's
     `WEBHOOK_SENDS_PER_MINUTE`, 10 by default; bucket `webhook_sends` in the `RateLimit` headers):
-    beyond it 429 `rate_limited` with `Retry-After`."""
-    delivery = await webhooks.test(principal.tenant, endpoint_id)
+    beyond it 429 `rate_limited` with `Retry-After`. A call that queues no delivery (404, 409) does not
+    count."""
+    delivery = await webhooks.test(principal.tenant, endpoint_id, limit)
     return _json(delivery, 202, f"/v1/webhook-deliveries/{delivery.id}")
 
 
@@ -167,8 +169,8 @@ async def test_endpoint(principal: WebhookSender, endpoint_id: uuid.UUID) -> JSO
 async def list_deliveries(
     principal: WebhookAdmin, query: Annotated[WebhookDeliveryQuery, Query()]
 ) -> WebhookDeliveryList:
-    """Newest first; filter by `job_id` or `file_id` (not both: 400), `endpoint_id` and `status`. Kept 30 days
-    by default."""
+    """Newest first; filter by `job_id`, `file_id` or `transcript_id` (only one of them: else 400),
+    `endpoint_id` and `status`. Kept 30 days by default."""
     return await webhooks.list_deliveries(principal.tenant, query)
 
 
@@ -198,10 +200,10 @@ async def get_delivery(principal: WebhookAdmin, delivery_id: uuid.UUID) -> Webho
         extra_responses={202: {"description": "The new delivery, `pending`.", "headers": _DELIVERY_LOCATION}},
     ),
 )
-async def redeliver(principal: WebhookSender, delivery_id: uuid.UUID) -> JSONResponse:
+async def redeliver(principal: WebhookAdmin, limit: Sends, delivery_id: uuid.UUID) -> JSONResponse:
     """A new delivery of the same event (the same `webhook-id` and body, a fresh signature) to the
     same endpoint, with a fresh retry schedule. Only once the original has ended (`succeeded` or
     `failed`): else 409 `webhook_delivery_pending`. Limited with `test` (`WEBHOOK_SENDS_PER_MINUTE`):
-    429 `rate_limited`."""
-    delivery = await webhooks.redeliver(principal.tenant, delivery_id)
+    429 `rate_limited`; a 404 or 409 does not count."""
+    delivery = await webhooks.redeliver(principal.tenant, delivery_id, limit)
     return _json(delivery, 202, f"/v1/webhook-deliveries/{delivery.id}")

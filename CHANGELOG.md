@@ -5,6 +5,108 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the projec
 [Semantic Versioning](https://semver.org/). The HTTP API (`/v1`) and the transcript
 format are versioned on their own; breaking changes to either are called out here.
 
+## [0.4.0] - 2026-12-14
+
+Contracts: `/v1` only gained fields, endpoints and values; nothing in `/v1` was removed or renamed.
+Transcript format version 1 only gained a field, flags and a warning code. Settings and the compose
+examples did change: the database settings are renamed (`POSTGRES_*` is gone), and the examples no
+longer include a database unless you add an overlay. Seven new migrations (`0010`–`0016`): stop the
+services, take the new compose files and settings, run `specivo-speech migrate` and
+`specivo-speech roles grant`, and update all workers together with the API; see
+[Upgrading to 0.4.0](docs/upgrading.md#upgrading-to-040).
+
+### Added
+
+- Added `specivo-speech local`: the API, live recognition, the workers and the housekeeper in one process on your own computer, with a SQLite file instead of a database server (the `local` extra).
+- Added remote engines: recognition at a vendor's speech API, off by default and allowed separately per deployment, tenant, key and request (`REMOTE_ENGINES_ENABLED`, `processing`, the `remote` commands).
+- Added `/v1/vendor-credentials` for a tenant's own vendor keys, and `result.remote_usage` on jobs that used a vendor.
+- Added fetch by URL: `POST /v1/files` takes a JSON body with an HTTPS URL from an allow-list (`URL_FETCH_*`, off by default).
+- Added custom output formats for conversions and edits (`format`: Opus, AAC, MP3, FLAC or WAV), listed as `conversion_formats` in `GET /v1/capabilities`.
+- Added `channels: split` for edits: one mono output per channel, with one time map.
+- Added `retime_transcript_id` for edits, which writes the transcript of the edited output without the removed words.
+- Added several inference pools in order of preference (`INFERENCE_POOLS`), including pools whose machine starts on demand, and `DAEMON_WORKER_POOLS` for the compose examples.
+- Added support for PgBouncer in session and transaction mode (`DATABASE_POOLER`, `MIGRATION_DATABASE_URL`, `roles grant --pgbouncer-userlist`, `roles sql --pgbouncer-auth-query`).
+- Added the compose overlays `compose.postgres.yml` and `compose.pgbouncer.yml` to every profile.
+- Added `WORKER_DB_POOL_*` for the database pools of the daemons and the housekeeper.
+- Added a `_FILE` variant for every secret setting.
+- Added `RETENTION_USAGE_MONTHS` (13): the housekeeper deletes older usage records, and `GET /v1/usage` answers `records_from`.
+- Added the `transcript.deleted` webhook event and a `transcript_id` filter on `GET /v1/webhook-deliveries`.
+- Added the file option `notify_before_expiry`, which turns off `file.expiring` for one file.
+- Added `WEBHOOKS_ENABLED`, which turns webhooks off for a deployment.
+- Added tracing support to every image, and a trace span per webhook delivery attempt.
+- Added `IDLE_EXIT_CODE`, so a host can tell an idle exit from a stop.
+- Added `HTTP_BIND` to the `gpu-vm` example.
+- Added the audit actions `media.tool_killed` and `audit_log.addresses_cleared`.
+- Added `doctor` checks for the database connection and pooler, the upload directory, the inference pools and the model memory budget, and `doctor --process local`.
+- Added a warning in the worker's log for each installed model that does not fit its memory budget.
+- Added a log warning when the failed-key throttle refuses requests from a proxy missing in `FORWARDED_ALLOW_IPS`.
+- Added the metric `speech_webhook_suspended`.
+- Added operator pages for the database, the local profile and remote engines.
+
+### Changed
+
+- The database is set with `DATABASE_URL`, `DATABASE_USER` and `DATABASE_PASSWORD` (or `DATABASE_PASSWORD_FILE`), which replace `POSTGRES_*`.
+- The compose examples' `compose.yml` expects your own PostgreSQL; the bundled one is an overlay, and its default user and database are now `speech`.
+- Every compose example passes the whole `.env` to its services, and each secret only to the services that need it; they need Docker Compose 2.24.4 or newer.
+- The `gpu-vm` example publishes the API on 127.0.0.1 only; set `HTTP_BIND` to open it.
+- Each service has a metrics network of its own, and the observability example uses an overlay per profile; its target label is `service` instead of `process`.
+- Media workers are named `media` (or `daemon+media`) instead of `daemon` in metrics, logs and traces.
+- Transcripts, conversions and edits share one timeline: time 0 is where a player starts, and gaps and late audio become silence, which counts as audio.
+- Open conversions and edits count toward the storage quota with their expected output size.
+- Audio quotas are checked again with the recording's real length, so an accepted job can fail with `quota_exceeded`.
+- WAV, AIFF and FLAC files count with the length in their header before they are probed.
+- `recognize_seconds_per_day` counts calls in flight, across all realtime processes.
+- A full pool refuses only tenants that use more than their share of it.
+- `Retry-After` of `queue_full` follows the tenant's recent pace, up to 15 minutes.
+- A suspended tenant's queued jobs and webhooks wait and continue in order when it is activated.
+- `WEBHOOK_SENDS_PER_MINUTE` counts over all API processes, and refused calls no longer count.
+- A key over its own rate limit is refused without a database query.
+- A key that has worked passes the failed-key throttle for 24 hours instead of 10 minutes.
+- CUDA memory figures of the models are measured and include decode memory, so a small card may offer fewer models at the default `WHISPER_BATCH_SIZE`.
+- The `local` example decodes 4 chunks at once, so the quick start works with 8 GB of memory.
+- With `LOG_FORMAT=json`, the HTTP server's lines are JSON too.
+- Known metric series exist at 0 from the start of each process, so `rate()` shows the first event.
+- Each process checks only the settings it uses.
+- `specivo-speech audit list --tenant` takes a tenant's name as well as its id.
+- `QUEUE_LISTEN` follows `DATABASE_POOLER` when it is not set.
+- `SPEECH_DB_PASSWORD_<ROLE>_FILE` now wins over the variable.
+- The shortest `silence` range in a `playback-aac` edit is now 104 ms.
+- A JSON request body is at most 64 KiB (413 `too_large`).
+
+### Removed
+
+- Removed the settings `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`.
+
+### Fixed
+
+- Fixed the first Whisper model staying in GPU memory after it was unloaded.
+- Fixed the model pool not keeping decode memory free for a model that was already loaded.
+- Fixed wrong times in transcripts, conversions and edits of videos with late audio and recordings with gaps, late packets or a clock that jumps back.
+- Fixed conversions and edits that could succeed without the end of a recording of unknown length.
+- Fixed voice messages with very low bit rates failing with `media_check_failed`.
+- Fixed media jobs running out of memory on machines with a thread stack limit above 8 MB.
+- Fixed correct AAC edits failing their own check.
+- Fixed two housekeepers sweeping at the same time behind a transaction pooler.
+- Fixed webhook deliveries being tried without end when the housekeeper stopped during an attempt.
+- Fixed settings in `.env` that never reached the services of the `local` and `gpu-vm` examples.
+- Fixed job and audio counters counting work that was rolled back.
+- Fixed a full disk answering uploads with 500 instead of 503 `busy`.
+- Fixed admin commands ending in a traceback when their database role lacks a right.
+- Fixed `doctor` failing on GPU machines because of the NVIDIA driver's own sockets.
+
+### Security
+
+- Log lines name an error by type and code, never by its message, and query strings are cut from access logs.
+- The compose examples create a schema owner that is not a superuser, and run the API and the CPU daemons with a read-only root filesystem.
+- Services refuse the development role passwords (`dev-<role>-password`) outside development.
+- Only the schema owner can write `cli` rows to the audit log, and a tenant purge clears the client addresses in its rows.
+- The worker and media database roles may insert only the columns they need.
+- JSON bodies are limited before they are read, also for requests without a valid key.
+
+### Internal
+
+- New migrations `0010_url_fetches`, `0011_remote_engines`, `0012_service_leases`, `0013_reservations_and_parking`, `0014_usage_sums_index`, `0015_audit_hardening` and `0016_webhook_follow_ups`.
+
 ## [0.3.0] - 2026-12-05
 
 Contracts: `/v1` only gained fields, endpoints, headers and values; nothing in `/v1` was removed

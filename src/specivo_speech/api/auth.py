@@ -19,9 +19,10 @@ stored network written in that form.
 
 **Cost.** The lookup is one indexed SELECT outside a transaction (no BEGIN or COMMIT). A
 key's ``last_used_at`` is written by ``record_use`` only after the key passed every check,
-and at most once a minute: a key used within the last minute costs no write. There is no
-cache of keys, so a revoked or expired key, or one of a suspended tenant, is refused from
-the next request on.
+and at most once a minute: a key used within the last minute costs no write. No key is let
+in without its lookup, so a revoked or expired key, or one of a suspended tenant, is refused
+from the next request on. Only a refusal may skip the lookup: that of a key out of its own
+rate limit, for a few seconds (``api.rate_limit.RefusedKeys``).
 """
 
 from __future__ import annotations
@@ -61,6 +62,8 @@ class Principal:
     # The key's own limits, checked by the routes that know the client's address.
     allowed_cidrs: tuple[str, ...] | None = None
     local_only: bool = False
+    # The key may send audio to remote engines, within its tenant's policy (added in 0.4.0).
+    remote_allowed: bool = False
     rate_limits: dict[str, Any] | None = field(default=None, hash=False, compare=False)
     # The tenant's quotas as read with the key (its requests per minute; ``core.quotas``).
     tenant_quotas: dict[str, Any] | None = field(default=None, hash=False, compare=False)
@@ -92,6 +95,7 @@ async def authenticate(token: str | None) -> Principal | None:
         scopes=frozenset(row.scopes),
         allowed_cidrs=tuple(row.allowed_cidrs) if row.allowed_cidrs is not None else None,
         local_only=row.local_only,
+        remote_allowed=row.remote_allowed,
         rate_limits=row.rate_limits,
         tenant_quotas=row.tenant_quotas,
         used_recently=row.used_recently,

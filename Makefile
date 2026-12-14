@@ -1,26 +1,28 @@
 # Specivo Speech: development commands. `make help` lists them.
 #
 # Ports (local machine):  dev API 8037, dev realtime 8038, dev PostgreSQL 5454,
-#                         test PostgreSQL 5455, test S3 server 9455.
+#                         test PostgreSQL 5455, test S3 server 9455, test PgBouncer 5456.
 
 RUN = uv run --frozen
-# The extras of the development environment: the API, the S3 client, the CPU engines (mocked in the
-# tests, but imported), OpenTelemetry (its tests) and the dev tools.
-EXTRAS = --extra server --extra s3 --extra daemon-cpu --extra otel --extra dev
+# The extras of the development environment: the API, the local profile's SQLite driver, the S3
+# client, the CPU engines (mocked in the tests, but imported), OpenTelemetry (its tests) and the
+# dev tools.
+EXTRAS = --extra server --extra local --extra s3 --extra daemon-cpu --extra otel --extra dev
 
 # PostgreSQL image of the test and dev stacks.
 SPECIVO_SPEECH_PG_IMAGE ?= postgres:19
 export SPECIVO_SPEECH_PG_IMAGE
 
 TEST_COMPOSE = docker compose -p specivo-speech-test -f deploy/test/compose.yml
-DEV_COMPOSE = docker compose -p specivo-speech-dev -f deploy/local/compose.yml
+DEV_COMPOSE = docker compose -p specivo-speech-dev -f deploy/local/compose.yml -f deploy/local/compose.postgres.yml
 # Optional dev services: make dev-up PROFILES="--profile realtime --profile daemon"
 PROFILES ?=
 
 # The test database (deploy/test/compose.yml). Override to use another server.
-TEST_DB_ENV = ENVIRONMENT=$${ENVIRONMENT:-development} POSTGRES_HOST=$${POSTGRES_HOST:-localhost} POSTGRES_PORT=$${POSTGRES_PORT:-5455} \
-	POSTGRES_USER=$${POSTGRES_USER:-transcribe} POSTGRES_PASSWORD=$${POSTGRES_PASSWORD:-devpassword} \
-	POSTGRES_DB=$${POSTGRES_DB:-transcribe}
+TEST_DB_ENV = ENVIRONMENT=$${ENVIRONMENT:-development} DATABASE_URL=$${DATABASE_URL:-postgresql://localhost:5455/transcribe} \
+	DATABASE_USER=$${DATABASE_USER:-transcribe} DATABASE_PASSWORD=$${DATABASE_PASSWORD:-devpassword}
+# PgBouncer's pool mode for test-pgbouncer: transaction or session.
+PGBOUNCER_MODE ?= transaction
 
 # Version from pyproject.toml: the one version source.
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
@@ -30,9 +32,9 @@ TARGET ?= cpu
 # The release branch this branch was cut from (newest local release/*).
 BASE ?= $(shell git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/heads/release/*' | head -1)
 
-.PHONY: help install lint format test test-db-up test-db-down dev-up dev-down \
+.PHONY: help install lint format test test-pgbouncer test-db-up test-db-down dev-up dev-down \
 	dev-key supply-chain licence-check third-party-notices sandbox-test complexity complexity-diff ty-baseline trivy-fs trivy-image sbom openapi openapi-compat transcript-schema time-map-schema coverage-doc \
-	dev-models-dir
+	dev-models-dir compose-smoke compose-smoke-local compose-smoke-cpu-server
 
 help:  ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t 18
@@ -78,15 +80,30 @@ format:  ## Fix lint findings that ruff can fix, and format
 	$(RUN) ruff format .
 
 test:  ## The test suite against the test database (make test-db-up first; starts the S3 server)
-	@echo "Test database: $(TEST_DB_ENV)" | sed 's/POSTGRES_PASSWORD=[^ ]*/POSTGRES_PASSWORD=***/'
+	@echo "Test database: $(TEST_DB_ENV)" | sed 's/DATABASE_PASSWORD=[^ ]*/DATABASE_PASSWORD=***/'
 	$(TEST_COMPOSE) up -d --wait test-s3
 	$(TEST_DB_ENV) $(RUN) pytest -q $(ARGS)
 
-test-db-up:  ## Start the test PostgreSQL on localhost:5455 and the S3 server on :9455 (tmpfs)
+# Starts test-db and PgBouncer itself and takes the whole test stack down afterwards (also
+# test-db-up's): run it on its own. Needs 10 GB free (PGBOUNCER_MIN_FREE_GB).
+test-pgbouncer:  ## The tests marked pgbouncer through PgBouncer on :5456 (PGBOUNCER_MODE=transaction|session)
+	PGBOUNCER_MODE=$(PGBOUNCER_MODE) PYTEST_ARGS="$(ARGS)" scripts/test-pgbouncer.sh
+
+# The compose profiles end to end: a fresh start, a transcript, a restart, cleanup. Each run
+# has its own compose project and free ports. cpu-server needs its image first (see the script).
+compose-smoke-local:  ## Smoke test of deploy/local: builds api and cpu, transcript, restart (SMOKE_ARGS=--keep|--data-dir)
+	python3 scripts/compose_smoke.py local $(SMOKE_ARGS)
+
+compose-smoke-cpu-server:  ## Smoke test of deploy/cpu-server from SPECIVO_SPEECH_IMAGE:IMAGE_TAG (SMOKE_IMAGE_TAG, SMOKE_ARGS)
+	python3 scripts/compose_smoke.py cpu-server --image-tag $(or $(SMOKE_IMAGE_TAG),smoke-cpu) $(SMOKE_ARGS)
+
+compose-smoke: compose-smoke-local compose-smoke-cpu-server  ## Both profiles
+
+test-db-up:  ## Start the test PostgreSQL on localhost:5455 (TLS on) and the S3 server on :9455 (tmpfs)
 	$(TEST_COMPOSE) up -d --wait
 
-test-db-down:  ## Stop and remove the test PostgreSQL
-	$(TEST_COMPOSE) down -v
+test-db-down:  ## Stop and remove the test PostgreSQL (and PgBouncer, if a run left it)
+	$(TEST_COMPOSE) --profile pgbouncer down -v
 
 # The dev stack's models directory (deploy/local/models unless MODELS_HOST_DIR is set):
 # created, and on Linux given to uid 10005 (the containers' user) by a throw-away
@@ -132,13 +149,13 @@ third-party-notices:  ## Regenerate THIRD-PARTY-NOTICES.md from uv.lock and scri
 # without the container's own filter.
 SANDBOX_IMAGE ?= specivo-speech-sandbox-test
 SECCOMP ?=
-# pytest for the in-image run, at uv.lock's versions (wheels only, no dependency resolution).
-SANDBOX_PYTEST = pytest==9.2.0 pluggy==1.6.0 iniconfig==2.3.0 packaging==26.1 pygments==2.20.0
+# pytest for the in-image run: wheels only, no dependency resolution, pinned by hash
+# (tests/sandbox-requirements.txt, uv.lock's versions and hashes).
 sandbox-test:  ## The media sandbox tests in the api image (SECCOMP=unconfined: without Docker's profile)
 	docker build --target api -t $(SANDBOX_IMAGE) .
 	docker run --rm $(if $(SECCOMP),--security-opt seccomp=$(SECCOMP)) --cap-drop ALL --security-opt no-new-privileges:true \
 		--tmpfs /tmp:exec -v "$(CURDIR)/tests:/w/tests:ro" $(SANDBOX_IMAGE) sh -c \
-		'python "$$(ls /usr/local/lib/python3*/ensurepip/_bundled/pip-*.whl)/pip" install -q --no-cache-dir --only-binary=:all: --no-deps --target /tmp/pt $(SANDBOX_PYTEST) && PYTHONPATH=/tmp/pt:/w python -m pytest -q -c /dev/null --noconftest -p no:cacheprovider /w/tests/test_media_sandbox.py'
+		'python "$$(ls /usr/local/lib/python3*/ensurepip/_bundled/pip-*.whl)/pip" install -q --no-cache-dir --only-binary=:all: --no-deps --require-hashes --target /tmp/pt -r /w/tests/sandbox-requirements.txt && PYTHONPATH=/tmp/pt:/w python -m pytest -q -c /dev/null --noconftest -p no:cacheprovider /w/tests/test_media_sandbox.py'
 
 complexity:  ## Functions above cognitive complexity 15 in the whole package (complexipy)
 	-$(RUN) complexipy src/specivo_speech --failed --sort desc --plain

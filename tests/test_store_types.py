@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -12,6 +13,9 @@ from sqlalchemy.exc import StatementError
 from specivo_speech.store import guard
 from specivo_speech.store.rows import JobRow, from_row
 from specivo_speech.store.types import JSONType, UTCDateTime, utc_after, utcnow
+
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
 
 BANGKOK = timezone(timedelta(hours=7))
 
@@ -26,7 +30,7 @@ def _table() -> Table:
     )
 
 
-@pytest.fixture(params=["sqlite", "postgresql"])
+@pytest.fixture(params=["sqlite", "store"])
 def engine(request, store_engines: Engine) -> Engine:
     return create_engine("sqlite://") if request.param == "sqlite" else store_engines
 
@@ -66,6 +70,14 @@ def test_sqlite_text_sorts_like_time() -> None:
         conn.execute(insert(table), [{"later": late}, {"later": early}])
         assert conn.execute(select(table.c.later).order_by(table.c.later)).scalars().all() == [early, late]
         assert conn.execute(select(table.c.later).where(table.c.later > utcnow())).all() == []
+
+
+def test_the_sqlite_clock_moves_within_a_transaction() -> None:
+    """``store.repos.clock``: the time of the statement, not of the transaction."""
+    with create_engine("sqlite://").begin() as conn:
+        first = conn.execute(select(utcnow())).scalar_one()
+        time.sleep(0.01)
+        assert conn.execute(select(utcnow())).scalar_one() > first
 
 
 def test_naive_datetimes_are_refused() -> None:

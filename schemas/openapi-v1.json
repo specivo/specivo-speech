@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Specivo Speech API",
-    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`). A conversion job (`POST /v1/conversions`, added in\n0.2.0) turns a file into checked audio for playback, recognition or the archive. An edit job\n(`POST /v1/edits`, added in 0.2.0) silences, beeps or cuts time ranges and proves the result,\nwith a time map (`schemas/speech-time-map-1.json`). A short\nphrase is recognised synchronously by `POST /v1/recognize`, which the realtime worker serves.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401; an address with too many failed keys gets 429 `rate_limited` first), its networks\n  (403 `address_not_allowed`), its rate limits (429 `rate_limited`), the scope (403\n  `insufficient_scope`).\n- **Limits** (added in 0.3.0): a key's or tenant's requests per minute answer 429\n  `rate_limited`; every answer to such a key carries the IETF `RateLimit-Policy` and\n  `RateLimit` headers. A submit past the tenant's queue limits answers 429 `queue_full`,\n  past its daily or monthly audio 429 `quota_exceeded`; an upload past its storage 413\n  `too_large` with `details.quota`. Every 429 has `Retry-After`. `GET /v1/quotas` shows\n  the limits and what is used, `GET /v1/usage` the usage sums.\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention.\n",
-    "version": "0.3.0",
+    "description": "Self-hosted speech-to-text. Upload media (`POST /v1/files`), create a transcription job\n(`POST /v1/transcriptions`), follow it at its `Location` (`GET /v1/jobs/{id}`), read the\ntranscript (`GET /v1/jobs/{id}/transcript`). A conversion job (`POST /v1/conversions`, added in\n0.2.0) turns a file into checked audio for playback, recognition or the archive. An edit job\n(`POST /v1/edits`, added in 0.2.0) silences, beeps or cuts time ranges and proves the result,\nwith a time map (`schemas/speech-time-map-1.json`). A short\nphrase is recognised synchronously by `POST /v1/recognize`, which the realtime worker serves.\n\n- **Keys:** `Authorization: Bearer ssk_...`. A key belongs to one tenant and sees only that\n  tenant's resources; another tenant's id answers 404 like an unknown one. Each operation\n  names its scope in `security` and `x-required-scope`: `read`; `batch` (implies `read`);\n  `recognize`; a tenant's `admin` (everything of its own tenant); `operator` (deployment-wide views only,\n  never implied by `admin`). The checks run in this order, before any lookup: the key\n  (401; an address with too many failed keys gets 429 `rate_limited` first), its networks\n  (403 `address_not_allowed`), its rate limits (429 `rate_limited`), the scope (403\n  `insufficient_scope`).\n- **Limits** (added in 0.3.0): a key's or tenant's requests per minute answer 429\n  `rate_limited`; every answer to such a key carries the IETF `RateLimit-Policy` and\n  `RateLimit` headers. A submit past the tenant's queue limits answers 429 `queue_full`,\n  past its daily or monthly audio 429 `quota_exceeded`; an upload past its storage 413\n  `too_large` with `details.quota`. Every 429 has `Retry-After`. `GET /v1/quotas` shows\n  the limits and what is used, `GET /v1/usage` the usage sums.\n- **Errors:** every error status has the same body (`ErrorBody`); clients switch on\n  `error.code` and treat an unknown code by its status. Invalid fields come as\n  `error.fields` with a short list of `code`s (`missing`, `unknown_field`, `invalid_type`,\n  `invalid_value`, `too_short`, `too_long`, `out_of_range`, `invalid_json`).\n- **Requests** refuse unknown fields and unknown query parameters (422 `invalid_params`), so\n  an option is never silently ignored.\n- **Creates** answer with `Location`, and take an `Idempotency-Key` (24 hours, per tenant\n  and operation): a retry with the same key and request gets the same status and the\n  resource as it is now (`Idempotency-Replayed: true`).\n- **Lists:** `?limit=` (default 50, at most 200) and `?cursor=`; `{\"data\": [...],\n  \"next_cursor\": ...}`, newest first by id. A page may hold fewer than `limit` items, even\n  none, while `next_cursor` is set: stop only when it is null.\n- **Headers:** every response carries `X-Request-Id` (yours when it is 1 to 128 of\n  `A-Z a-z 0-9 . _ : -`, else generated). A W3C `traceparent` is accepted. `/v1` responses\n  are `Cache-Control: no-store`.\n- **Compatibility and the enum policy:** inside `/v1` fields, endpoints and values are only added. Responses are\n  open objects (ignore fields you do not know). Enumerations that only grow are strings with\n  their current values in `x-known-values` (job types, file roles, error, warning and event\n  codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:\n  job and file `status`, `word_timings`, a stage's `status`, diarization modes, source\n  retention, a file's `fetch.status`.\n",
+    "version": "0.4.0",
     "x-api-major": 1
   },
   "paths": {
@@ -306,7 +306,7 @@
           "files"
         ],
         "summary": "Upload a file",
-        "description": "Store media for later jobs. `multipart/form-data` with a `file` part; the size limit applies\nwhile the body arrives (413 `too_large`). Answers 201 with the file, `status: ready`, and its\n`Location`. An idempotent replay compares the fields and the content's size and SHA-256.",
+        "description": "Store media for later jobs. `multipart/form-data` with a `file` part; the size limit applies\nwhile the body arrives (413 `too_large`). Answers 201 with the file, `status: ready`, and its\n`Location`. An idempotent replay compares the fields and the content's size and SHA-256.\n\nOr JSON with a `url` (added in 0.4.0, off unless the deployment turns it on): the URL must be\n`https` and on the allow-list of the deployment and of the tenant (422 `url_not_allowed` with\n`details.reason`: `disabled`, `invalid_url`, `scheme_not_allowed`, `not_on_allow_list`). Answers\n201 with the file `status: pending`; the service fetches it (redirects only within the\nallow-list, private and loopback addresses refused) and the file turns `ready` or `failed`, with\nthe reason in `fetch.error`. Poll `GET /v1/files/{id}`.",
         "operationId": "create_file_v1_files_post",
         "security": [
           {
@@ -346,7 +346,7 @@
         ],
         "responses": {
           "201": {
-            "description": "The file, `status: ready`.",
+            "description": "The file: `status: ready` after an upload, `status: pending` with `fetch` for a URL.",
             "content": {
               "application/json": {
                 "schema": {
@@ -520,7 +520,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`, `url_not_allowed`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -586,7 +586,7 @@
             }
           },
           "503": {
-            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`. Codes: `url_fetch_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -615,6 +615,11 @@
         "requestBody": {
           "required": true,
           "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileFetchRequest"
+              }
+            },
             "multipart/form-data": {
               "schema": {
                 "$ref": "#/components/schemas/FileUploadForm"
@@ -1613,7 +1618,7 @@
           "transcriptions"
         ],
         "summary": "Create a transcription job",
-        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language filled in, the model of each stage chosen from what the running\nworkers have installed, see `GET /v1/capabilities`); everything that can be refused is refused here\nwith 422 (503 `not_ready` while no inference worker runs). Answers 202 with the job, `status:\nqueued`, and its `Location`; follow it there.",
+        "description": "JSON with the `file_id` of an uploaded file, or `multipart/form-data` with the media (`file`)\nand the options as a JSON part (`options`) for one-call clients. The request is checked as it will\nrun (the tenant's default language filled in, the model of each stage chosen from what the running\nworkers have installed, see `GET /v1/capabilities`); everything that can be refused is refused here\nwith 422 (503 `not_ready` while no worker that could run it is running). Answers 202 with the job, `status:\nqueued`, and its `Location`; follow it there.",
         "operationId": "create_transcription_v1_transcriptions_post",
         "security": [
           {
@@ -1848,7 +1853,7 @@
             }
           },
           "422": {
-            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_params`, `language_detection_unavailable`, `model_unavailable`, `priority_not_allowed`, `unsupported_language`.",
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `alignment_unavailable`, `diarization_unavailable`, `invalid_params`, `language_detection_unavailable`, `model_unavailable`, `policy_forbids_remote`, `priority_not_allowed`, `unsupported_language`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1968,7 +1973,7 @@
           "conversions"
         ],
         "summary": "Create a conversion job",
-        "description": "Convert one audio stream of an uploaded file (`file_id`) to a preset: `playback` (Opus in WebM or\nOgg), `playback-aac` (AAC-LC in M4A), `recognition` (FLAC 16 kHz mono) or `archive` (lossless FLAC),\nwith optional `channels`, `loudness`, `stream` and a clip (`start_ms`, `end_ms`). A media worker\nwrites the outputs and checks each one (format, decoded duration, expected duration) before the job\nsucceeds; `result.output_file_ids` names them (`role: converted`), `result.time_map` maps the source's\ntimeline onto them. `DELETE /v1/jobs/{id}` deletes the outputs, never the input. Answers 202 with the\njob and its `Location`.",
+        "description": "Convert one audio stream of an uploaded file (`file_id`) to a preset: `playback` (Opus in WebM or Ogg),\n`playback-aac` (AAC-LC in M4A), `recognition` (FLAC 16 kHz mono) or `archive` (lossless FLAC), or to a\n`format` of your own (codec, container, sample rate, bit rate; added in 0.4.0), with optional `channels`,\n`loudness`, `stream` and a clip (`start_ms`, `end_ms`). A media worker writes the outputs and checks each\none (format, decoded duration, expected duration) before the job succeeds; `result.output_file_ids` names\nthem (`role: converted`), `result.time_map` maps the source's timeline onto them. `DELETE /v1/jobs/{id}`\ndeletes the outputs, never the input. Answers 202 with the job and its `Location`.",
         "operationId": "create_conversion_v1_conversions_post",
         "security": [
           {
@@ -2292,7 +2297,7 @@
           "edits"
         ],
         "summary": "Create an edit job",
-        "description": "Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,\nwith `pad_ms` and `fade_ms`, into one audio output (`output`: `same` or a conversion preset). An\noperation may name segments of a transcript of the file instead of a range (`segment_ids` with\n`transcript_id`, added in 0.3.0). A media\nworker decodes the stream once, edits the samples, encodes, and checks the output before the job\nsucceeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge\nfor lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.\n`result.output_file_ids` names the output (`role: edited`), `result.time_map` maps the source's\ntimeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input\nis deleted when the job succeeds (`result.deletion_receipt`). `DELETE /v1/jobs/{id}` deletes the\noutput, never the input. `GET /v1/edits/{id}/time-map` returns the time map again, also from an\nearlier file of a chain of edits. Answers 202 with the job and its `Location`.",
+        "description": "Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,\nwith `pad_ms` and `fade_ms`, into one audio output (`output`: `same`, a conversion preset or, since\n0.4.0, a `format` of your own), or one per channel with `channels: split` (added in 0.4.0). An\noperation may name segments of a transcript of the file instead of a range (`segment_ids` with\n`transcript_id`, added in 0.3.0). A media\nworker decodes the stream once, edits the samples, encodes, and checks the output before the job\nsucceeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge\nfor lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.\n`result.output_file_ids` names the output or outputs (`role: edited`), `result.time_map` maps the source's\ntimeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input\nis deleted when the job succeeds (`result.deletion_receipt`). With `retime_transcript_id` (added in\n0.4.0) the job also makes the transcript of the output from a transcript of the file, without what was\nsaid in the edited ranges (`result.retimed_transcript_id`). `DELETE /v1/jobs/{id}` deletes the\noutputs and that new transcript, never the input. `GET /v1/edits/{id}/time-map` returns the\ntime map again, also from an earlier file of a chain of edits. Answers 202 with the job and its `Location`.",
         "operationId": "create_edit_v1_edits_post",
         "security": [
           {
@@ -4418,7 +4423,7 @@
           "jobs"
         ],
         "summary": "The transcript of a job",
-        "description": "The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the\njob is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it\nfailed or was cancelled; 410 `transcript_expired` or `transcript_deleted` once the transcript was\ndeleted (added in 0.2.0).",
+        "description": "The same as `GET /v1/transcripts/{result.transcript_id}`; of an edit (added in 0.4.0), the\ntranscript it re-timed (`result.retimed_transcript_id`). 409 `transcript_not_ready` while the\njob is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it\nfailed or was cancelled; 410 `transcript_expired` or `transcript_deleted` once the transcript was\ndeleted (added in 0.2.0).",
         "operationId": "get_job_transcript_v1_jobs__job_id__transcript_get",
         "security": [
           {
@@ -5406,7 +5411,7 @@
           "models"
         ],
         "summary": "What this deployment can run",
-        "description": "The models the running workers have installed, the pools, and the coverage table: for each language,\nwhich recognisers, aligners and language detection there are. A transcription is planned against\nexactly this, so a client can see before it submits that a language has no aligner here. Empty\n`models` while no inference worker is running.",
+        "description": "The models the running workers have installed, the pools, and the coverage table: for each language,\nwhich recognisers, aligners and language detection there are. A transcription is planned against\nexactly this, so a client can see before it submits that a language has no aligner here. Empty\n`models` while no inference worker is running; a pool with `available: on_demand` keeps the models of\nits last worker. Remote models are listed only when the deployment, the tenant's vendor allow-list and\nthis key allow their vendor and a credential exists (`features.remote_engines`; added in 0.4.0).",
         "operationId": "get_capabilities_v1_capabilities_get",
         "responses": {
           "200": {
@@ -6443,6 +6448,27 @@
               }
             }
           },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
           "422": {
             "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
             "content": {
@@ -6879,6 +6905,27 @@
           },
           "404": {
             "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7339,6 +7386,27 @@
               }
             }
           },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
           "422": {
             "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
             "content": {
@@ -7645,7 +7713,7 @@
           "webhooks"
         ],
         "summary": "Send a ping event",
-        "description": "Queue a `ping` event to this endpoint (signed like every event); follow the delivery to see\nthe receiver's answer. `test` and `redeliver` together are limited per tenant (the deployment's\n`WEBHOOK_SENDS_PER_MINUTE`, 10 by default; bucket `webhook_sends` in the `RateLimit` headers):\nbeyond it 429 `rate_limited` with `Retry-After`.",
+        "description": "Queue a `ping` event to this endpoint (signed like every event); follow the delivery to see\nthe receiver's answer. `test` and `redeliver` together are limited per tenant (the deployment's\n`WEBHOOK_SENDS_PER_MINUTE`, 10 by default; bucket `webhook_sends` in the `RateLimit` headers):\nbeyond it 429 `rate_limited` with `Retry-After`. A call that queues no delivery (404, 409) does not\ncount.",
         "operationId": "test_endpoint_v1_webhook_endpoints__endpoint_id__test_post",
         "security": [
           {
@@ -7881,7 +7949,7 @@
           "webhooks"
         ],
         "summary": "List webhook deliveries",
-        "description": "Newest first; filter by `job_id` or `file_id` (not both: 400), `endpoint_id` and `status`. Kept 30 days\nby default.",
+        "description": "Newest first; filter by `job_id`, `file_id` or `transcript_id` (only one of them: else 400),\n`endpoint_id` and `status`. Kept 30 days by default.",
         "operationId": "list_deliveries_v1_webhook_deliveries_get",
         "security": [
           {
@@ -7960,6 +8028,25 @@
               "title": "File Id"
             },
             "description": "Deliveries of `file.*` events about this file. Not with `job_id`. Added in 0.3.0."
+          },
+          {
+            "name": "transcript_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Deliveries of `transcript.*` events about this transcript. Not with `job_id` or `file_id`. Added in 0.4.0.",
+              "title": "Transcript Id"
+            },
+            "description": "Deliveries of `transcript.*` events about this transcript. Not with `job_id` or `file_id`. Added in 0.4.0."
           },
           {
             "name": "endpoint_id",
@@ -8385,7 +8472,7 @@
           "webhooks"
         ],
         "summary": "Send a delivery again",
-        "description": "A new delivery of the same event (the same `webhook-id` and body, a fresh signature) to the\nsame endpoint, with a fresh retry schedule. Only once the original has ended (`succeeded` or\n`failed`): else 409 `webhook_delivery_pending`. Limited with `test` (`WEBHOOK_SENDS_PER_MINUTE`):\n429 `rate_limited`.",
+        "description": "A new delivery of the same event (the same `webhook-id` and body, a fresh signature) to the\nsame endpoint, with a fresh retry schedule. Only once the original has ended (`succeeded` or\n`failed`): else 409 `webhook_delivery_pending`. Limited with `test` (`WEBHOOK_SENDS_PER_MINUTE`):\n429 `rate_limited`; a 404 or 409 does not count.",
         "operationId": "redeliver_v1_webhook_deliveries__delivery_id__redeliver_post",
         "security": [
           {
@@ -8827,7 +8914,7 @@
           "usage"
         ],
         "summary": "Usage sums",
-        "description": "Sums of the tenant's usage records in `[from, to)` (at most 400 days), grouped by `kind` (default),\n`model`, and a UTC `day` or `month`. A record is written for every finished job (`transcription`,\n`conversion`, `edit`: the audio of its result) and every answered `POST /v1/recognize` (`recognize`).\nFailed and cancelled jobs write none. No content, no file names.",
+        "description": "Sums of the tenant's usage records in `[from, to)` (at most 400 days), grouped by `kind` (default),\n`model`, and a UTC `day` or `month`. A record is written for every finished job (`transcription`,\n`conversion`, `edit`: the audio of its result) and every answered `POST /v1/recognize` (`recognize`).\nFailed and cancelled jobs write none. No content, no file names. Records are kept for a number of\nmonths (`RETENTION_USAGE_MONTHS`): those from before `records_from` may already be deleted, and the sums of such a\nperiod may be incomplete or empty.",
         "operationId": "get_usage_v1_usage_get",
         "security": [
           {
@@ -9199,6 +9286,590 @@
             "$ref": "#/components/parameters/Traceparent"
           }
         ]
+      }
+    },
+    "/v1/vendor-credentials": {
+      "get": {
+        "tags": [
+          "remote engines"
+        ],
+        "summary": "List vendor credentials",
+        "description": "The tenant's own credentials, by vendor, without their secrets, each with the region of its endpoint\nas the deployment lists it. The deployment's are not listed. Added in 0.4.0.",
+        "operationId": "list_credentials_v1_vendor_credentials_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VendorCredentialList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "admin"
+            ]
+          }
+        ],
+        "x-required-scope": "admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "remote engines"
+        ],
+        "summary": "Store a vendor credential",
+        "description": "The tenant's own credential for a remote engine's vendor; it replaces one the tenant had for that\nvendor and wins over the deployment's. Only when the deployment lets the tenant use credentials of its\nown and the key itself may send audio to remote engines (else 403 `policy_forbids_remote`, `details.level`\n`tenant` or `key`). The secret is write-only (never returned). The endpoint is one the deployment lists for\nthe vendor (default the first; another is 422), and its region is the deployment's, never the tenant's;\nit must resolve to public addresses only, checked now and before every call. A credential alone sends\nnothing: the deployment (`REMOTE_ENGINES_ENABLED`), the tenant's vendor and region allow-lists and the\nkey (`remote_allowed`) must all allow the vendor. Needs the deployment's secret key (else 503\n`remote_engines_unavailable`). Added in 0.4.0.",
+        "operationId": "create_credential_v1_vendor_credentials_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VendorCredentialCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The credential, without its secret.",
+            "headers": {
+              "Location": {
+                "description": "`/v1/vendor-credentials`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VendorCredential"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request (`bad_request`): unparsable JSON or multipart, a bad cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`). Codes: `policy_forbids_remote`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "413": {
+            "description": "Body, file or transcript to render above the deployment's limit (`too_large`); with `details.quota` (added in 0.3.0): a quota of the tenant, e.g. `storage_gb`, or a job larger than an audio quota by itself.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code). Codes: `invalid_params`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`. Codes: `remote_engines_unavailable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": [
+              "admin"
+            ]
+          }
+        ],
+        "x-required-scope": "admin",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ]
+      }
+    },
+    "/v1/vendor-credentials/{credential_id}": {
+      "delete": {
+        "tags": [
+          "remote engines"
+        ],
+        "summary": "Delete a vendor credential",
+        "description": "Delete one of the tenant's credentials. Jobs of the vendor then use the deployment's credential, if\nthere is one. Deleting it does not delete what a vendor received. Added in 0.4.0.",
+        "operationId": "delete_credential_v1_vendor_credentials__credential_id__delete",
+        "security": [
+          {
+            "bearerAuth": [
+              "admin"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "credential_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Credential Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/XRequestId"
+          },
+          {
+            "$ref": "#/components/parameters/Traceparent"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "401": {
+            "description": "No key, or a key that is unknown, revoked, expired or of a suspended tenant (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "403": {
+            "description": "The key lacks the route's scope (`insufficient_scope`, `details.required_scope`), or the client address is outside the key's networks (`address_not_allowed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown id, or one of another tenant (`not_found`): the two are indistinguishable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "422": {
+            "description": "Valid syntax, but the request cannot run (`invalid_params` with `fields`, or a specific code).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or quota (`rate_limited`, `quota_exceeded`, `queue_full`); always with `Retry-After`. `rate_limited`: the key's or the tenant's requests per minute, or too many failed key lookups from this address. `queue_full` and `quota_exceeded` name the limit in `details` (`quota`, `limit`, `used`, `unit`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error (`internal_error`); retryable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready or too busy (`not_ready`, `busy`), or a feature the deployment has not configured (`webhooks_unavailable`); always with `Retry-After`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              },
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              },
+              "RateLimit": {
+                "$ref": "#/components/headers/RateLimit"
+              },
+              "RateLimit-Policy": {
+                "$ref": "#/components/headers/RateLimitPolicy"
+              }
+            }
+          }
+        },
+        "x-required-scope": "admin"
       }
     },
     "/v1/recognize": {
@@ -9833,7 +10504,7 @@
             },
             "type": "array",
             "title": "Pools",
-            "description": "`media`, then `inference`, then any other pool that has open jobs or live workers, by name."
+            "description": "`media`, then `inference`, then any other pool that `INFERENCE_POOLS` names or that has open jobs or live workers, by name."
           },
           "workers": {
             "items": {
@@ -9957,10 +10628,16 @@
               "auth.throttle_suppressed",
               "audit_log.read",
               "audit_log.expired",
+              "audit_log.addresses_cleared",
               "audit_log.retention_changed",
               "retention.run",
               "schema.migrated",
-              "roles.granted"
+              "roles.granted",
+              "key.remote_changed",
+              "vendor_credential.created",
+              "vendor_credential.deleted",
+              "remote.dispatched",
+              "media.tool_killed"
             ]
           },
           "actor_kind": {
@@ -10021,7 +10698,7 @@
               }
             ],
             "title": "Target Id",
-            "description": "Its id (a key's public prefix for `key_prefix`)."
+            "description": "Its id (for `key_prefix`, only in entries written before 0.4.0: a key's public prefix)."
           },
           "ip": {
             "anyOf": [
@@ -10033,7 +10710,7 @@
               }
             ],
             "title": "Ip",
-            "description": "The client address as the API saw it (after a trusted proxy's forwarding header)."
+            "description": "The client address as the API saw it (after a trusted proxy's forwarding header). Cleared when the tenant is purged."
           },
           "request_id": {
             "anyOf": [
@@ -10169,6 +10846,14 @@
             "type": "array",
             "title": "Conversion Presets",
             "description": "The conversion presets and whether the media workers' ffmpeg can write each. Added in 0.3.0."
+          },
+          "conversion_formats": {
+            "items": {
+              "$ref": "#/components/schemas/FormatInfo"
+            },
+            "type": "array",
+            "title": "Conversion Formats",
+            "description": "The custom output formats (`format` of a conversion or an edit's output): what each takes, and whether the media workers can write it. Added in 0.4.0."
           }
         },
         "type": "object",
@@ -10182,7 +10867,7 @@
           "limits"
         ],
         "title": "Capabilities",
-        "description": "What this deployment can run now: the models every running inference worker has\ninstalled (any of them may take a job). The planner routes only to these models."
+        "description": "What this deployment can run now: for each inference pool, the models every running worker of\nthe pool has installed (any of them may take its jobs). The planner routes only to these models,\nand runs all stages of a job in one pool (`models[].pools`)."
       },
       "ConversionRetention": {
         "properties": {
@@ -10202,13 +10887,25 @@
           "preset": {
             "type": "string",
             "title": "Preset",
-            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8). `custom`: the `format` (added in 0.4.0). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "playback",
               "playback-aac",
               "recognition",
-              "archive"
+              "archive",
+              "custom"
             ]
+          },
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomFormatSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The custom format, with `preset: custom`. Added in 0.4.0."
           },
           "container": {
             "anyOf": [
@@ -10220,7 +10917,7 @@
               }
             ],
             "title": "Container",
-            "description": "`playback`: the container; null for the other presets. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`playback`: the container; null for anything else. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "webm",
               "ogg"
@@ -10229,7 +10926,7 @@
           "channels": {
             "type": "string",
             "title": "Channels",
-            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets (more are mixed down to stereo) and 8 for the archive; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets and lossy formats (more are mixed down to stereo) and 8 for the archive and lossless formats; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "mono",
               "keep",
@@ -10239,7 +10936,7 @@
           "loudness": {
             "type": "string",
             "title": "Loudness",
-            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets and, since 0.4.0, the lossy formats (`opus`, `aac`, `mp3`) only. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "none",
               "speech"
@@ -10289,6 +10986,68 @@
         "title": "ConversionSettings",
         "description": "A conversion as it runs: every default filled in at submit. Added in 0.2.0."
       },
+      "CustomFormatSettings": {
+        "properties": {
+          "codec": {
+            "type": "string",
+            "title": "Codec",
+            "description": "`opus`, `aac` (AAC-LC), `mp3` (constant bit rate), `flac` (lossless; 16 bit from a source of 16 bits, else 24) or `pcm_s16le` (uncompressed, 16 bit). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "opus",
+              "aac",
+              "mp3",
+              "flac",
+              "pcm_s16le"
+            ]
+          },
+          "container": {
+            "type": "string",
+            "title": "Container",
+            "description": "`opus`: `webm` (default) or `ogg`. The others have one: `aac` in `m4a`, `mp3` in `mp3`, `flac` in `flac`, `pcm_s16le` in `wav`. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "webm",
+              "ogg",
+              "m4a",
+              "mp3",
+              "flac",
+              "wav"
+            ]
+          },
+          "sample_rate": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Rate",
+            "description": "In Hz; null: the source's (`flac` and `pcm_s16le`)."
+          },
+          "bitrate_kbps": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bitrate Kbps",
+            "description": "In kbit/s, of all channels; null: the codec's default per channel, or a lossless codec."
+          }
+        },
+        "type": "object",
+        "required": [
+          "codec",
+          "container",
+          "sample_rate",
+          "bitrate_kbps"
+        ],
+        "title": "CustomFormatSettings",
+        "description": "The custom format as it runs. Added in 0.4.0."
+      },
       "DatabaseHealth": {
         "properties": {
           "status": {
@@ -10331,7 +11090,7 @@
           "cause": {
             "type": "string",
             "title": "Cause",
-            "description": "`api`: `DELETE /v1/files/{id}` or `DELETE /v1/transcripts/{id}`; `delete_source`: an edit; `retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` (its outputs); `expiry`: the housekeeper, at the expiry (`expires_at`) of files, transcripts or job records; `purge`: the tenant's purge by the operator. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`api`: `DELETE /v1/files/{id}` or `DELETE /v1/transcripts/{id}`; `delete_source`: an edit; `retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` (its outputs; since 0.4.0 its transcript too, on a receipt of its own); `expiry`: the housekeeper, at the expiry (`expires_at`) of files, transcripts or job records; `purge`: the tenant's purge by the operator. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "api",
               "delete_source",
@@ -10374,7 +11133,7 @@
               }
             ],
             "title": "Job Id",
-            "description": "The job that deleted them, or whose outputs they were."
+            "description": "The job that deleted them, or whose outputs or transcript they were."
           },
           "blobs": {
             "type": "integer",
@@ -10412,7 +11171,7 @@
             },
             "type": "array",
             "title": "Transcript Ids",
-            "description": "The transcripts deleted (their rows stay as tombstones)."
+            "description": "The transcripts deleted (their rows stay as tombstones while the job does)."
           },
           "job_ids": {
             "items": {
@@ -10543,14 +11302,26 @@
           "preset": {
             "type": "string",
             "title": "Preset",
-            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or `mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, `mono` or, since 0.4.0, `split`; recognition audio is mono), or since 0.4.0 one with `format` and `channels`. Opus is written in VoIP mode. The output is audio only. `custom`: the `format` (added in 0.4.0). Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "same",
               "playback",
               "playback-aac",
               "recognition",
-              "archive"
+              "archive",
+              "custom"
             ]
+          },
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomFormatSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The custom format, with `preset: custom`. Added in 0.4.0."
           },
           "container": {
             "anyOf": [
@@ -10701,6 +11472,19 @@
           "delete_source": {
             "type": "boolean",
             "title": "Delete Source"
+          },
+          "retime_transcript_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retime Transcript Id",
+            "description": "The transcript to carry onto the output's timeline, as submitted. Added in 0.4.0."
           }
         },
         "type": "object",
@@ -10767,7 +11551,7 @@
           "decoded_duration_ms"
         ],
         "title": "EditVerification",
-        "description": "What the check of the output measured. Added in 0.2.0."
+        "description": "What the check of the output measured; with several outputs (`channels: split`) each was checked on its own and\nthis is the worst of them. Added in 0.2.0."
       },
       "ErrorBody": {
         "properties": {
@@ -10834,6 +11618,8 @@
               "priority_not_allowed",
               "invalid_ranges",
               "preset_unavailable",
+              "url_not_allowed",
+              "policy_forbids_remote",
               "rate_limited",
               "quota_exceeded",
               "queue_full",
@@ -10841,6 +11627,8 @@
               "not_ready",
               "busy",
               "webhooks_unavailable",
+              "url_fetch_unavailable",
+              "remote_engines_unavailable",
               "deadline_exceeded"
             ]
           },
@@ -10931,6 +11719,67 @@
         ],
         "title": "Features"
       },
+      "FetchError": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "description": "Why the last attempt failed. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "url_not_allowed",
+              "address_not_allowed",
+              "unresolvable",
+              "too_many_redirects",
+              "http_status",
+              "bad_response",
+              "too_large",
+              "quota_exceeded",
+              "timeout",
+              "connection_failed",
+              "tls_failed",
+              "invalid_url",
+              "scheme_not_allowed",
+              "secret_unavailable",
+              "file_gone",
+              "expired",
+              "interrupted",
+              "internal_error"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "description": "For people; may change. Never contains the URL."
+          },
+          "http_status": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Status",
+            "description": "The server's status, for `http_status`."
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "FetchError"
+      },
+      "FetchStatus": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "succeeded",
+          "failed"
+        ],
+        "title": "FetchStatus"
+      },
       "FieldError": {
         "properties": {
           "location": {
@@ -10974,6 +11823,43 @@
         "title": "FieldError",
         "description": "One invalid input field. Never carries the submitted value."
       },
+      "FileFetch": {
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/FetchStatus",
+            "description": "`pending` while the housekeeper fetches it (also between attempts); `succeeded`: the file is `ready`; `failed`: the file is `failed`."
+          },
+          "host": {
+            "type": "string",
+            "title": "Host",
+            "description": "The URL's host (the rest of the URL is never shown)."
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "description": "Attempts started so far, one that is running or was cut off included."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FetchError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last attempt's failure; while `pending` it is being tried again."
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "host",
+          "attempts"
+        ],
+        "title": "FileFetch",
+        "description": "How the content of a file created from a URL is being fetched (added in 0.4.0)."
+      },
       "FileList": {
         "properties": {
           "data": {
@@ -11013,7 +11899,7 @@
           },
           "status": {
             "$ref": "#/components/schemas/FileStatus",
-            "description": "`ready` after an upload. `deleted`: the content is gone (deleted by the client, with a file it was made from, by `retention.source = delete_on_success` of a job, by an edit's `delete_source`, or by expiry); the row stays while jobs refer to it, without `filename`, `client_ref`, `metadata` and `sha256` (cleared in 0.2.0)."
+            "description": "`ready` after an upload. `pending` while a file created from a URL is fetched, then `ready` or `failed` (see `fetch`). `deleted`: the content is gone (deleted by the client, with a file it was made from, by `retention.source = delete_on_success` of a job, by an edit's `delete_source`, or by expiry); the row stays while jobs refer to it, without `filename`, `client_ref`, `metadata` and `sha256` (cleared in 0.2.0)."
           },
           "role": {
             "type": "string",
@@ -11146,6 +12032,23 @@
               }
             ],
             "title": "Deleted At"
+          },
+          "notify_before_expiry": {
+            "type": "boolean",
+            "title": "Notify Before Expiry",
+            "description": "Whether a `file.expiring` webhook is sent before it expires: as the upload or fetch asked, `true` for job outputs. Added in 0.4.0.",
+            "default": true
+          },
+          "fetch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileFetch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set for a file created from a URL (added in 0.4.0); null for uploads and outputs."
           }
         },
         "type": "object",
@@ -11184,6 +12087,110 @@
         ],
         "title": "FileStatus"
       },
+      "FormatInfo": {
+        "properties": {
+          "codec": {
+            "type": "string",
+            "title": "Codec",
+            "description": "`opus`, `aac` (AAC-LC), `mp3` (constant bit rate), `flac` (lossless; 16 bit from a source of 16 bits, else 24) or `pcm_s16le` (uncompressed, 16 bit). Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "opus",
+              "aac",
+              "mp3",
+              "flac",
+              "pcm_s16le"
+            ]
+          },
+          "container": {
+            "type": "string",
+            "title": "Container",
+            "description": "The container. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "webm",
+              "ogg",
+              "m4a",
+              "mp3",
+              "flac",
+              "wav"
+            ]
+          },
+          "sample_rates": {
+            "items": {
+              "$ref": "#/components/schemas/FormatRate"
+            },
+            "type": "array",
+            "title": "Sample Rates"
+          },
+          "default_sample_rate": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Sample Rate",
+            "description": "Null: the source's."
+          },
+          "default_kbps_per_channel": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Kbps Per Channel",
+            "description": "Null: a lossless codec."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "`available`: every running media worker that checked its ffmpeg can write it. `unavailable`: one of them lacks the encoder or the container format, or is of a release before 0.4.0; a conversion or edit that asks for it is refused with `preset_unavailable`. `unknown`: no running media worker has checked yet; a job waits for one. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "available",
+              "unavailable",
+              "unknown"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "codec",
+          "container",
+          "sample_rates",
+          "default_sample_rate",
+          "default_kbps_per_channel",
+          "status"
+        ],
+        "title": "FormatInfo",
+        "description": "A custom output format and whether the media workers can write it. Added in 0.4.0."
+      },
+      "FormatRate": {
+        "properties": {
+          "sample_rate": {
+            "type": "integer",
+            "title": "Sample Rate"
+          },
+          "bitrates_kbps": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Bitrates Kbps",
+            "description": "The bit rates allowed, of all channels; empty for a lossless codec."
+          }
+        },
+        "type": "object",
+        "required": [
+          "sample_rate",
+          "bitrates_kbps"
+        ],
+        "title": "FormatRate",
+        "description": "What a codec takes at one sample rate. Added in 0.4.0."
+      },
       "JobError": {
         "properties": {
           "code": {
@@ -11195,6 +12202,8 @@
             ],
             "x-known-values": [
               "source_missing",
+              "transcript_missing",
+              "retime_failed",
               "unsupported_input",
               "format_not_allowed",
               "no_audio_stream",
@@ -11455,7 +12464,9 @@
               "webm",
               "ogg",
               "m4a",
-              "flac"
+              "flac",
+              "mp3",
+              "wav"
             ]
           },
           "codec": {
@@ -11465,7 +12476,9 @@
             "x-known-values": [
               "opus",
               "aac",
-              "flac"
+              "flac",
+              "mp3",
+              "pcm_s16le"
             ]
           },
           "sample_rate": {
@@ -11645,7 +12658,7 @@
               }
             ],
             "title": "Plan",
-            "description": "Transcriptions: the model of each stage as the planner chose it at submit, with the reason (`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable`, `not_requested` or `not_needed`; `model`; `models`: for the alignment the aligner of every language, for the recognition only the languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: the `language_id` stage, and `candidates` and `code_switching` when the request gave them. The shape may grow inside `/v1`."
+            "description": "Transcriptions: the model of each stage as the planner chose it at submit, with the reason (`stages.<stage>`: `status` `planned`, `in_recognition`, `unavailable`, `not_requested` or `not_needed`; `model`; `models`: for the alignment the aligner of every language, for the recognition only the languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, `tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: the `language_id` stage, and `candidates` and `code_switching` when the request gave them. Added in 0.4.0: `pool`, the inference pool that runs the job. The shape may grow inside `/v1`."
           },
           "input_file_id": {
             "anyOf": [
@@ -11835,7 +12848,22 @@
               }
             ],
             "title": "Transcript Expires At",
-            "description": "Transcriptions: when retention deletes the transcript (`request.expiry.transcript_days` after it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript is kept until deleted, or is already gone. Added in 0.3.0."
+            "description": "Transcriptions, and since 0.4.0 edits with `retime_transcript_id`: when retention deletes the transcript (`request.expiry.transcript_days` after it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript is kept until deleted, or is already gone. Added in 0.3.0."
+          },
+          "remote_usage": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RemoteUsage"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remote Usage",
+            "description": "Transcriptions that ran a stage on a remote engine: per vendor and model, the calls, the audio sent and the cost. Absent when nothing left the deployment. Added in 0.4.0."
           },
           "output_file_ids": {
             "anyOf": [
@@ -11851,7 +12879,7 @@
               }
             ],
             "title": "Output File Ids",
-            "description": "Conversions: the output files (`role: converted`), one, or one per channel in channel order with `channels: split`. Edits: the one output (`role: edited`). Added in 0.2.0."
+            "description": "Conversions: the output files (`role: converted`), one, or one per channel in channel order with `channels: split`. Edits: the same with `role: edited` (several since 0.4.0). Added in 0.2.0."
           },
           "outputs": {
             "anyOf": [
@@ -11927,6 +12955,19 @@
               }
             ],
             "description": "Edits with `delete_source`: what was deleted. Added in 0.2.0."
+          },
+          "retimed_transcript_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retimed Transcript Id",
+            "description": "Edits with `retime_transcript_id`: the new transcript, on the output's timeline; null without the option. Added in 0.4.0."
           }
         },
         "type": "object",
@@ -12075,7 +13116,8 @@
               "mixed_language_suspected",
               "languages_merged",
               "range_clamped",
-              "source_in_use"
+              "source_in_use",
+              "text_not_trimmed"
             ]
           },
           "stage": {
@@ -12131,6 +13173,21 @@
             ],
             "title": "Segments",
             "description": "How many segments it concerns. Added in 0.2.0."
+          },
+          "segment_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segment Ids",
+            "description": "The segments it concerns, by id in the job's transcript (`text_not_trimmed`). Added in 0.4.0."
           }
         },
         "type": "object",
@@ -12464,7 +13521,7 @@
           "data"
         ],
         "title": "ModelList",
-        "description": "The models that running workers have installed (catalogue entries)."
+        "description": "The models that running workers have installed (catalogue entries), and those of the pools\nthat are started on demand."
       },
       "ModelResource": {
         "properties": {
@@ -12532,7 +13589,7 @@
             },
             "type": "array",
             "title": "Pools",
-            "description": "The pools whose running workers all have it installed."
+            "description": "The inference pools that can run it: every running worker of the pool has it installed, or the last worker of a pool that is started on demand had it."
           },
           "devices": {
             "items": {
@@ -12764,7 +13821,7 @@
           "available": {
             "type": "string",
             "title": "Available",
-            "description": "`now`: a worker of the pool is running. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`now`: a worker of the pool is running. `on_demand` (sent since 0.4.0): none is, and a job for the pool waits until one starts. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "now",
               "on_demand"
@@ -12772,7 +13829,8 @@
           },
           "workers": {
             "type": "integer",
-            "title": "Workers"
+            "title": "Workers",
+            "description": "The pool's running workers."
           }
         },
         "type": "object",
@@ -12850,7 +13908,7 @@
           "status": {
             "type": "string",
             "title": "Status",
-            "description": "`available`: every running media worker that checked its ffmpeg has the preset's encoder. `unavailable`: one of them lacks it; a conversion or edit that writes the preset is refused with `preset_unavailable`. `unknown`: no running media worker has checked yet; a job waits for one. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "`available`: every running media worker that checked its ffmpeg can write the preset: it has the encoder and the container format (for `playback`, WebM). `unavailable`: one of them lacks it; a conversion or edit that writes the preset is refused with `preset_unavailable`. `unknown`: no running media worker has checked yet; a job waits for one. Values are added inside `/v1`; treat an unknown one as unknown.",
             "x-known-values": [
               "available",
               "unavailable",
@@ -13008,11 +14066,13 @@
           },
           "recognize_seconds_today": {
             "type": "number",
-            "title": "Recognize Seconds Today"
+            "title": "Recognize Seconds Today",
+            "description": "Recognize audio of the UTC day, calls in flight included when a quota applies."
           },
           "storage_gb": {
             "type": "number",
-            "title": "Storage Gb"
+            "title": "Storage Gb",
+            "description": "Stored files plus the expected outputs of queued and running conversions and edits, in GB."
           }
         },
         "type": "object",
@@ -13305,6 +14365,75 @@
         ],
         "title": "RecognizedWord"
       },
+      "RemoteUsage": {
+        "properties": {
+          "vendor": {
+            "type": "string",
+            "title": "Vendor"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "description": "The catalogue id of the remote model."
+          },
+          "calls": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Calls",
+            "description": "Calls that sent audio to the vendor, over every attempt of the job: one per chunk, retries and failed calls included."
+          },
+          "failed_calls": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Failed Calls",
+            "description": "Of `calls`, those that failed after the audio was sent (a timeout, a broken connection, an error answer or one that could not be read); the vendor may still bill them.",
+            "default": 0
+          },
+          "audio_ms": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Audio Ms",
+            "description": "Audio in milliseconds: what the vendor billed for a call that succeeded (at most a little over the chunk), what was sent for a failed one."
+          },
+          "cost_micros": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Micros",
+            "description": "Millionths of `currency`: the vendor's figures, else estimates (`cost_estimated`), for the calls that succeeded; failed calls carry no cost. Null when no cost is known."
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
+          },
+          "cost_estimated": {
+            "type": "boolean",
+            "title": "Cost Estimated",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "vendor",
+          "model",
+          "calls",
+          "audio_ms"
+        ],
+        "title": "RemoteUsage",
+        "description": "What a transcription sent to one remote engine (added in 0.4.0)."
+      },
       "RetentionSettings": {
         "properties": {
           "source": {
@@ -13376,7 +14505,7 @@
               }
             ],
             "title": "Text Raw",
-            "description": "The recogniser's plain form, or null."
+            "description": "The recogniser's plain form, or null (always in a re-timed transcript)."
           },
           "confidence": {
             "anyOf": [
@@ -13425,12 +14554,14 @@
               "x-known-values": [
                 "forced_cut",
                 "overlap",
-                "low_confidence"
+                "low_confidence",
+                "edited",
+                "edited_range_overlap"
               ]
             },
             "type": "array",
             "title": "Flags",
-            "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`."
+            "description": "`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), `low_confidence`. Added in 0.4.0, in a re-timed transcript: `edited` (an edited range touches the segment; the words in it are gone), `edited_range_overlap` (an edited range touches the segment, or may, and its words have no usable times: its text is kept whole and may hold what the range removed)."
           }
         },
         "additionalProperties": true,
@@ -13891,7 +15022,7 @@
               }
             ],
             "title": "Output File Id",
-            "description": "The output the map is for, when the job wrote one output."
+            "description": "The output the map is for, when the job wrote one output; null with several (`channels: split`), which share it."
           },
           "source_duration_ms": {
             "anyOf": [
@@ -14188,7 +15319,8 @@
               "language_id_failed",
               "language_uncertain",
               "mixed_language_suspected",
-              "languages_merged"
+              "languages_merged",
+              "text_not_trimmed"
             ]
           },
           "stage": {
@@ -14244,6 +15376,21 @@
             ],
             "title": "Segments",
             "description": "How many segments it concerns."
+          },
+          "segment_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Segment Ids",
+            "description": "The segments it concerns, by id (`text_not_trimmed`). Added in 0.4.0."
           },
           "ranges": {
             "anyOf": [
@@ -14335,6 +15482,22 @@
           },
           "retention": {
             "$ref": "#/components/schemas/RetentionSettings"
+          },
+          "processing": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Processing",
+            "description": "The request's `processing` (`any` or `local`); absent on jobs submitted before 0.4.0. Added in 0.4.0. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "any",
+              "local"
+            ]
           }
         },
         "type": "object",
@@ -14367,6 +15530,19 @@
             "type": "array",
             "title": "Group By"
           },
+          "records_from": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Records From",
+            "description": "Usage records from before this time (the start of a UTC month) may already be deleted: sums of an earlier period may be incomplete. Null: the deployment deletes none by age. Added in 0.4.0."
+          },
           "data": {
             "items": {
               "$ref": "#/components/schemas/UsageRow"
@@ -14380,6 +15556,7 @@
           "from",
           "to",
           "group_by",
+          "records_from",
           "data"
         ],
         "title": "UsageList",
@@ -14457,6 +15634,155 @@
         ],
         "title": "UsageRow"
       },
+      "VendorCredential": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "vendor": {
+            "type": "string",
+            "title": "Vendor"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope",
+            "description": "`tenant`: the tenant's own. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "x-known-values": [
+              "tenant",
+              "deployment"
+            ]
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "endpoint": {
+            "type": "string",
+            "title": "Endpoint"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Region",
+            "description": "The region of the endpoint as the deployment lists it (the one the tenant's allowed regions are checked against); null when the deployment no longer lists the endpoint (the credential is then not used)."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "vendor",
+          "scope",
+          "endpoint",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "VendorCredential",
+        "description": "A credential without its secret."
+      },
+      "VendorCredentialCreate": {
+        "properties": {
+          "vendor": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+            "title": "Vendor",
+            "description": "The vendor key the catalogue's remote models and the tenant's allow-list use (lower-case letters, digits and `-`, 1 to 40).",
+            "examples": [
+              "example-vendor"
+            ]
+          },
+          "endpoint": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Endpoint",
+            "description": "The vendor API's base URL (the adapter appends its path, e.g. `/audio/transcriptions`): one of the endpoints the deployment lists for the vendor; default the first. Every address the host resolves to must be public (a tenant's credential never reaches private networks). Checked here and before every call.",
+            "examples": [
+              "https://api.example.com/v1"
+            ]
+          },
+          "secret": {
+            "type": "string",
+            "maxLength": 4096,
+            "minLength": 1,
+            "pattern": "^[\\x21-\\x7e]+$",
+            "format": "password",
+            "title": "Secret",
+            "description": "The vendor API key. Write-only: stored sealed with the deployment's secret key, never returned, logged or shown in an error.",
+            "writeOnly": true
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label",
+            "description": "A label for people."
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "vendor",
+          "secret"
+        ],
+        "title": "VendorCredentialCreate"
+      },
+      "VendorCredentialList": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/VendorCredential"
+            },
+            "type": "array",
+            "title": "Data"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "VendorCredentialList",
+        "description": "Every credential the tenant has (one per vendor), by vendor. Not paged."
+      },
       "WebhookDelivery": {
         "properties": {
           "id": {
@@ -14486,6 +15812,7 @@
               "job.deleted",
               "file.expiring",
               "file.deleted",
+              "transcript.deleted",
               "ping"
             ]
           },
@@ -14515,6 +15842,19 @@
             "title": "File Id",
             "description": "The file a `file.*` event is about (null for other events). Added in 0.3.0."
           },
+          "transcript_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Transcript Id",
+            "description": "The transcript a `transcript.*` event is about (null for other events). Added in 0.4.0."
+          },
           "status": {
             "type": "string",
             "title": "Status",
@@ -14528,7 +15868,7 @@
           "attempts": {
             "type": "integer",
             "title": "Attempts",
-            "description": "Attempts made so far."
+            "description": "Attempts started so far, one that is running or was cut off included."
           },
           "next_attempt_at": {
             "anyOf": [
@@ -14689,7 +16029,8 @@
               "job.cancelled",
               "job.deleted",
               "file.expiring",
-              "file.deleted"
+              "file.deleted",
+              "transcript.deleted"
             ]
           },
           "enabled": {
@@ -14741,7 +16082,7 @@
           "default": {
             "type": "boolean",
             "title": "Default",
-            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and of their transcripts, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
             "default": false
           },
           "created_at": {
@@ -14788,10 +16129,10 @@
               "$ref": "#/components/schemas/WebhookEvent"
             },
             "type": "array",
-            "maxItems": 6,
+            "maxItems": 7,
             "minItems": 1,
             "title": "Events",
-            "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Their `data` holds ids, the cause and times only."
+            "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Added in 0.4.0: `transcript.deleted` (a transcript was deleted, by a client, with its job or at its expiry). Their `data` holds ids, the cause and times only."
           },
           "description": {
             "anyOf": [
@@ -14811,7 +16152,7 @@
           "default": {
             "type": "boolean",
             "title": "Default",
-            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and of their transcripts, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
             "default": false
           }
         },
@@ -14866,9 +16207,9 @@
                   "$ref": "#/components/schemas/WebhookEvent"
                 },
                 "type": "array",
-                "maxItems": 6,
+                "maxItems": 7,
                 "minItems": 1,
-                "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Their `data` holds ids, the cause and times only."
+                "description": "The event types this endpoint receives. Added in 0.3.0: `job.deleted` (a job record was deleted, by `DELETE /v1/jobs/{id}` or its expiry), `file.expiring` (before retention deletes a file; the deployment's `WEBHOOK_FILE_EXPIRING_HOURS`, 24 by default) and `file.deleted` (a file was deleted, by a client or its expiry). Added in 0.4.0: `transcript.deleted` (a transcript was deleted, by a client, with its job or at its expiry). Their `data` holds ids, the cause and times only."
               },
               {
                 "type": "null"
@@ -14955,7 +16296,8 @@
               "job.cancelled",
               "job.deleted",
               "file.expiring",
-              "file.deleted"
+              "file.deleted",
+              "transcript.deleted"
             ]
           },
           "enabled": {
@@ -15007,7 +16349,7 @@
           "default": {
             "type": "boolean",
             "title": "Default",
-            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
+            "description": "The tenant's default endpoint (added in 0.3.0): events of jobs that name no `webhook_endpoint_id`, and of their transcripts, and file events, go to the default alone when it subscribes to their type (also while it is disabled: then nothing is sent). Without a default, or for a type the default does not subscribe to, they go to every endpoint that receives them. Making one the default makes the previous default an ordinary endpoint.",
             "default": false
           },
           "created_at": {
@@ -15051,7 +16393,8 @@
           "job.cancelled",
           "job.deleted",
           "file.expiring",
-          "file.deleted"
+          "file.deleted",
+          "transcript.deleted"
         ],
         "title": "WebhookEvent",
         "description": "An event type an endpoint can receive."
@@ -15283,6 +16626,17 @@
         "title": "CodeSwitching",
         "type": "string"
       },
+      "Codec": {
+        "enum": [
+          "opus",
+          "aac",
+          "mp3",
+          "flac",
+          "pcm_s16le"
+        ],
+        "title": "Codec",
+        "type": "string"
+      },
       "Container": {
         "enum": [
           "webm",
@@ -15297,7 +16651,19 @@
         "properties": {
           "preset": {
             "$ref": "#/components/schemas/Preset",
-            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8)."
+            "description": "`playback`: Opus, 32 kbit/s per channel, 48 kHz, mono, in WebM (`container: ogg` for Ogg). `playback-aac`: AAC-LC, 64 kbit/s per channel, 44.1 kHz, mono, in M4A with the index at the front. `recognition`: FLAC, 16 kHz, mono, 16 bit (what the recognisers take). `archive`: FLAC at the source's sample rate (at most 192 kHz; 48 kHz when the source states none) and channels (at most 8). Required without a `format`, and refused next to one."
+          },
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomFormat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A format of your own instead of a preset: a `codec` and, when the defaults do not fit, its `container`, `sample_rate` and `bitrate_kbps`. How many channels an output has is said by `channels` alone: `mono` and `split` write one, `keep` the source's, at most 2 for `opus`, `aac` and `mp3` and 8 for `flac` and `pcm_s16le`. A value the table does not have: 422 `invalid_params` with the allowed ones. `GET /v1/capabilities` lists every combination in `conversion_formats`. Added in 0.4.0."
           },
           "container": {
             "anyOf": [
@@ -15321,12 +16687,12 @@
               }
             ],
             "default": null,
-            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets (more are mixed down to stereo) and 8 for the archive; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings."
+            "description": "`mono` (default except for `archive`): mixed down to one channel. `keep` (default for `archive`): the source's channels, at most 2 for the playback presets and lossy formats (more are mixed down to stereo) and 8 for the archive and lossless formats; not for `recognition`. `split`: one mono output per channel of the stream (at most 8), in channel order, for two-channel call recordings."
           },
           "loudness": {
             "$ref": "#/components/schemas/Loudness",
             "default": "none",
-            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets only."
+            "description": "`none` (default). `speech`: single-pass EBU R128 normalisation to about -16 LUFS (true peak -1.5 dBTP); the playback presets and, since 0.4.0, the lossy formats (`opus`, `aac`, `mp3`) only."
           },
           "stream": {
             "default": 0,
@@ -15348,7 +16714,7 @@
               }
             ],
             "default": null,
-            "description": "A clip of the stream, in milliseconds of the source. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
+            "description": "A clip of the stream, in milliseconds of the source as a player counts them. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
             "title": "Start Ms"
           },
           "end_ms": {
@@ -15363,7 +16729,7 @@
               }
             ],
             "default": null,
-            "description": "A clip of the stream, in milliseconds of the source. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
+            "description": "A clip of the stream, in milliseconds of the source as a player counts them. `start_ms` from 0, `end_ms` at least 100 ms after it; a clip past the end of the recording ends with it, one that starts after it fails the job (`clip_out_of_range`). The job's `result.time_map` says where the clip lies.",
             "title": "End Ms"
           },
           "priority": {
@@ -15436,10 +16802,64 @@
           }
         },
         "required": [
-          "preset",
           "file_id"
         ],
         "title": "ConversionRequest",
+        "type": "object"
+      },
+      "CustomFormat": {
+        "additionalProperties": false,
+        "description": "One custom output format. Added in 0.4.0.",
+        "properties": {
+          "codec": {
+            "$ref": "#/components/schemas/Codec",
+            "description": "`opus`, `aac` (AAC-LC), `mp3` (constant bit rate), `flac` (lossless; 16 bit from a source of 16 bits, else 24) or `pcm_s16le` (uncompressed, 16 bit)."
+          },
+          "container": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FormatContainer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`opus`: `webm` (default) or `ogg`. The others have one: `aac` in `m4a`, `mp3` in `mp3`, `flac` in `flac`, `pcm_s16le` in `wav`."
+          },
+          "sample_rate": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "In Hz. Default: 48000 for `opus`, 44100 for `aac` and `mp3`, the source's rate for `flac` and `pcm_s16le` (at most 192000; 48000 when the source states none). An Opus file always plays at 48000 Hz and its result says so: here it is the rate the audio is encoded at, which bounds its band.",
+            "title": "Sample Rate"
+          },
+          "bitrate_kbps": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "In kbit/s, of all channels of an output together. Default: per channel 32 for `opus`, 64 for `aac` and `mp3`. Not for `flac` and `pcm_s16le`. Allowed, by sample rate, for one channel and for two: `opus`: 16000 Hz: 24, 32, 48, 64; 24000 Hz: 24, 32, 48, 64, 96; 48000 Hz: 24, 32, 48, 64, 96, 128. `aac`: 22050 Hz: 48, 64, 96, 128; 24000 Hz: 48, 64, 96, 128; 32000 Hz: 48, 64, 96, 128, 160, 192; 44100 Hz: 64, 96, 128, 160, 192, 256; 48000 Hz: 64, 96, 128, 160, 192, 256. `mp3`: 16000 Hz: 48, 64, 96, 128, 160; 22050 Hz: 48, 64, 96, 128, 160; 24000 Hz: 48, 64, 96, 128, 160; 32000 Hz: 48, 64, 96, 128, 160, 192, 256, 320; 44100 Hz: 48, 64, 96, 128, 160, 192, 256, 320; 48000 Hz: 48, 64, 96, 128, 160, 192, 256, 320. `flac`: 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000 Hz. `pcm_s16le`: 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000 Hz.",
+            "title": "Bitrate Kbps"
+          }
+        },
+        "required": [
+          "codec"
+        ],
+        "title": "CustomFormat",
         "type": "object"
       },
       "Diarization": {
@@ -15521,7 +16941,7 @@
         "properties": {
           "preset": {
             "default": "same",
-            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or `mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only. Values are added inside `/v1`; treat an unknown one as unknown.",
+            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, `mono` or, since 0.4.0, `split`; recognition audio is mono), or since 0.4.0 one with `format` and `channels`. Opus is written in VoIP mode. The output is audio only. Values are added inside `/v1`; treat an unknown one as unknown.",
             "title": "Preset",
             "type": "string",
             "x-known-values": [
@@ -15531,6 +16951,18 @@
               "recognition",
               "archive"
             ]
+          },
+          "format": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CustomFormat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A format of your own instead of a preset: a `codec` and, when the defaults do not fit, its `container`, `sample_rate` and `bitrate_kbps`. How many channels an output has is said by `channels` alone: `mono` and `split` write one, `keep` the source's, at most 2 for `opus`, `aac` and `mp3` and 8 for `flac` and `pcm_s16le`. A value the table does not have: 422 `invalid_params` with the allowed ones. `GET /v1/capabilities` lists every combination in `conversion_formats`. Added in 0.4.0. Not next to a `preset`, `same` included."
           },
           "container": {
             "anyOf": [
@@ -15554,7 +16986,7 @@
               }
             ],
             "default": null,
-            "description": "`keep` (default) or `mono`."
+            "description": "`keep` (default): the source's channels, at most 2 for a lossy codec and 8 for a lossless one. `mono`: mixed down to one. `split` (added in 0.4.0): one mono output per channel of the stream (at most 8, else the job fails with `too_many_channels`), in channel order. The same ranges are applied to every channel, each output is checked on its own, and when one fails its check the job fails without any output."
           }
         },
         "title": "EditOutput",
@@ -15612,7 +17044,7 @@
               }
             ],
             "default": "same",
-            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or `mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only.",
+            "description": "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: `playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, `mono` or, since 0.4.0, `split`; recognition audio is mono), or since 0.4.0 one with `format` and `channels`. Opus is written in VoIP mode. The output is audio only.",
             "title": "Output"
           },
           "stream": {
@@ -15625,9 +17057,23 @@
           },
           "delete_source": {
             "default": false,
-            "description": "Default false. True: once the output passed its checks, the input file is deleted in the same step as the job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. `result.deletion_receipt` says what went. When another queued or running job reads one of those files, nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`.",
+            "description": "Default false. True: once the output passed its checks, the input file is deleted in the same step as the job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. `result.deletion_receipt` says what went. When another queued or running job reads one of those files, nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`. With `retime_transcript_id` that transcript is deleted too, or kept with the file; other transcripts of the file stay.",
             "title": "Delete Source",
             "type": "boolean"
+          },
+          "retime_transcript_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A transcript of this file (its `source.timeline.file_id`). The job then also makes a new transcript, on the output's timeline and without what was said in the edited ranges (`result.retimed_transcript_id`); the given one does not change. A word that overlaps an applied range at all is removed. A segment that a range touches, or may touch, and whose words have no usable times is kept whole: it gets the flag `edited_range_overlap` and the job the warning `text_not_trimmed`. An unknown or deleted transcript, or one of another file, or a `stream` other than 0: 422 `invalid_params`; larger than 32 MB of JSON, or than the deployment reads: 413 `too_large`. With `channels: split` there is one new transcript: the outputs share their timeline, its `source.timeline.file_id` names the first, and it is taken here and in `operations[].transcript_id` for every one of them. Added in 0.4.0.",
+            "title": "Retime Transcript Id"
           },
           "priority": {
             "default": 5,
@@ -15692,6 +17138,89 @@
           "file_id"
         ],
         "title": "EditRequest",
+        "type": "object"
+      },
+      "FileFetchRequest": {
+        "additionalProperties": false,
+        "description": "The JSON body of `POST /v1/files`: a file fetched from a URL (added in 0.4.0).",
+        "properties": {
+          "url": {
+            "description": "An `https` URL that answers a plain `GET` with the media bytes (a presigned object-storage URL, for example). It must start with one of the deployment's prefixes (`URL_FETCH_PREFIXES`) and one of the tenant's; off unless the deployment sets `URL_FETCH_ENABLED` (422 `url_not_allowed`). Never returned, logged or kept after the fetch: it is stored encrypted until then.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "description": "The original file name (no control characters), stored only when sent as this field (the multipart part's own file name is ignored). Shown back to the client; never used in a path or a download name.",
+                "maxLength": 255,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Filename"
+          },
+          "client_ref": {
+            "anyOf": [
+              {
+                "description": "An opaque reference of the client (at most 200 characters, no control characters), returned unchanged and usable as a list filter. Do not put anything here you would not store in another system.",
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Ref"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "description": "Opaque JSON object of the client (at most 50 keys, 8 KiB as compact JSON, no NUL characters), returned unchanged. Not searchable.",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Metadata"
+          },
+          "ttl_seconds": {
+            "anyOf": [
+              {
+                "minimum": 60,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "As for an upload: counted from the create, not from the fetch.",
+            "title": "Ttl Seconds"
+          },
+          "notify_before_expiry": {
+            "default": true,
+            "description": "`false`: no `file.expiring` webhook about this file. The other file events are not affected. Added in 0.4.0.",
+            "title": "Notify Before Expiry",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "FileFetchRequest",
         "type": "object"
       },
       "FileUploadForm": {
@@ -15763,6 +17292,12 @@
             "default": null,
             "description": "Delete the file this many seconds after the upload, whether jobs used it or not (a file a queued or running job reads waits for it). Without it, the file is kept the tenant's source period (`RETENTION_SOURCE_HOURS` by default) after its last job ended. At most the deployment's cap (`RETENTION_SOURCE_MAX_HOURS`; above it: 422 `invalid_params`, `out_of_range`). Added in 0.2.0.",
             "title": "Ttl Seconds"
+          },
+          "notify_before_expiry": {
+            "default": true,
+            "description": "`false`: no `file.expiring` webhook about this file. The other file events are not affected. Added in 0.4.0.",
+            "title": "Notify Before Expiry",
+            "type": "boolean"
           }
         },
         "required": [
@@ -15770,6 +17305,18 @@
         ],
         "title": "FileUploadForm",
         "type": "object"
+      },
+      "FormatContainer": {
+        "enum": [
+          "webm",
+          "ogg",
+          "m4a",
+          "mp3",
+          "flac",
+          "wav"
+        ],
+        "title": "FormatContainer",
+        "type": "string"
       },
       "Loudness": {
         "enum": [
@@ -15839,6 +17386,14 @@
           "archive"
         ],
         "title": "Preset",
+        "type": "string"
+      },
+      "Processing": {
+        "enum": [
+          "any",
+          "local"
+        ],
+        "title": "Processing",
         "type": "string"
       },
       "Retention": {
@@ -16009,6 +17564,11 @@
             "$ref": "#/components/schemas/WordTimings",
             "default": "preferred"
           },
+          "processing": {
+            "$ref": "#/components/schemas/Processing",
+            "default": "any",
+            "description": "`any` (default): the planner may choose a remote engine when the deployment, the tenant's vendor allow-list and this key all allow its vendor and a credential exists (local only otherwise, the default of every level). `local`: no audio leaves the deployment; a remote model pinned with it is 422 `policy_forbids_remote`. A request can only narrow what the levels above allow. Added in 0.4.0."
+          },
           "diarization": {
             "anyOf": [
               {
@@ -16158,6 +17718,11 @@
           "word_timings": {
             "$ref": "#/components/schemas/WordTimings",
             "default": "preferred"
+          },
+          "processing": {
+            "$ref": "#/components/schemas/Processing",
+            "default": "any",
+            "description": "`any` (default): the planner may choose a remote engine when the deployment, the tenant's vendor allow-list and this key all allow its vendor and a credential exists (local only otherwise, the default of every level). `local`: no audio leaves the deployment; a remote model pinned with it is 422 `policy_forbids_remote`. A request can only narrow what the levels above allow. Added in 0.4.0."
           },
           "diarization": {
             "anyOf": [

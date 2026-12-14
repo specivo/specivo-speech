@@ -29,7 +29,7 @@ sequenceDiagram
     M->>B: copy the upload into the job's scratch directory
     M->>M: ffprobe and ffmpeg in the sandbox: 16 kHz mono FLAC
     M->>B: store the recognition copy (a derived file)
-    M->>DB: probe on the upload, derived file row, job to pool inference, NOTIFY speech_jobs_inference
+    M->>DB: probe on the upload, derived file row, job to the planned inference pool, NOTIFY speech_jobs_<pool>
     I->>DB: claim, lease starts
     I->>B: materialise the recognition audio
     loop each planned stage
@@ -62,11 +62,77 @@ stored first, then the row is committed. A client can also upload and submit in 
 
 **2. Submit and plan.** `POST /v1/transcriptions` checks the request as it will run. The
 tenant's default language is filled in, and the planner picks the model of every stage from
-the models that every live inference worker has installed. Whatever cannot run is refused here
+the models that every live worker of an inference pool has installed, and with several pools
+(`INFERENCE_POOLS`, added in 0.4.0) the pool that fits best. Whatever cannot run is refused here
 with 422 (`unsupported_language`, `model_unavailable`, `alignment_unavailable`,
-`diarization_unavailable`), or 503 `not_ready` when no inference worker is running. A job is
+`diarization_unavailable`), or 503 `not_ready` when no inference worker that could run it is running. A job is
 never queued only to fail later for a reason known at submit. The plan is stored on the job and
 the worker runs it as it is. See [Model routing](model-routing.md).
+
+**Admission.** *Added in 0.3.0.* Before a job is inserted, the request passes the key check and
+the tenant's limits, in this order:
+
+```mermaid
+flowchart TD
+  R["Request with a Bearer key"] --> T{"too many failed key lookups<br/>from this address?"}
+  T -->|"yes"| E1["429 rate_limited<br/>(the database is not asked)"]
+  T -->|"no"| K{"key valid?"}
+  K -->|"no"| E2["401 unauthorized"]
+  K -->|"yes"| N{"client address allowed for the key?"}
+  N -->|"no"| E3["403 address_not_allowed"]
+  N -->|"yes"| L{"key or tenant over its<br/>requests per minute?"}
+  L -->|"yes"| E4["429 rate_limited"]
+  L -->|"no"| S{"scope allows the route?"}
+  S -->|"no"| E5["403 insufficient_scope"]
+  S -->|"yes"| I{"Idempotency-Key seen before?"}
+  I -->|"yes"| RP["replay the first answer<br/>(never refused)"]
+  I -->|"no"| P["check the request's fields (422)"]
+  P --> X["lock the tenant's row, count its queue and usage"]
+  X --> A{"the job alone larger<br/>than an audio limit?"}
+  A -->|"yes"| E8["413 too_large"]
+  A -->|"no"| Q{"queued jobs or audio,<br/>or the pool's queued audio, over a limit?"}
+  Q -->|"yes"| E6["429 queue_full"]
+  Q -->|"no"| D{"daily or monthly audio over its quota?"}
+  D -->|"yes"| E7["429 quota_exceeded"]
+  D -->|"no"| L2{"can a pool run it (the plan)?"}
+  L2 -->|"no"| E9["422, or 503 not_ready"]
+  L2 -->|"yes"| J["insert the job, NOTIFY"]
+```
+
+- The failed-key throttle and the rate limits are token buckets in each API (and realtime)
+  process's memory: with several replicas a client gets up to that many times the limit. A key
+  its own limit refused in the last 5 seconds is refused again without the lookup while its bucket
+  is empty (added in 0.4.0).
+- Admission runs in the transaction that inserts the job, with the tenant's row locked
+  (`FOR NO KEY UPDATE`; locks are taken tenant, then file, then job), so one tenant's
+  submissions are counted one after the other. The pool ceiling (`POOL_MAX_QUEUED_HOURS`) counts
+  every tenant's queued audio, refuses only a tenant that has its
+  [fair share](../operators/quotas.md#the-pool-ceiling-and-fair-shares) queued already, and is
+  soft across tenants. A tenant found suspended under the lock gets `401`.
+- A request that a queue limit refuses is never planned, and one that cannot run is told so last. With
+  several inference pools the ceiling (`POOL_MAX_QUEUED_HOURS`) is checked for the pool the job is
+  planned for, so the plan is made then. A request that cannot run has no such pool: it gets its 422
+  where a single full pool would answer 429. An upload that
+  submits in one call is checked against the limits before its body is read; with several pools the
+  inference pool's ceiling only after it.
+- A job's audio is its input's probed duration. An input not yet probed counts with the
+  length in its header (WAV, AIFF, FLAC) or as its size at `ADMISSION_AUDIO_KBPS` (128 kbit/s), at most `MEDIA_MAX_DURATION_SECS`; the estimate is stored
+  as `jobs.audio_ms` and replaced by the media worker's probe. Daily and monthly audio is the
+  usage records since the UTC day or month began plus the `audio_ms` of every queued and running
+  job.
+- An upload, a conversion and an edit are also checked against the tenant's `storage_gb`. A
+  conversion or an edit stores the expected size of its outputs on the job
+  (`jobs.reserved_bytes`), which counts as stored while the job is open. The media worker puts the
+  estimate of its own probe in its place before it writes anything; a job whose outputs no longer
+  fit fails with `quota_exceeded`. A
+  retry (`POST /v1/jobs/{id}/retry`) is admitted again like a new job.
+
+The limits and their settings are on [Quotas and limits](../operators/quotas.md); the answers a
+client sees are in [Errors](../integrators/errors.md).
+
+**Trace context.** *Added in 0.3.0.* A `traceparent` header on the request that creates a job is
+stored on the job (`jobs.trace_parent`), so the workers' spans join the request's trace even
+hours later, when tracing is on ([Monitoring](../operators/monitoring.md)).
 
 **3. The media pool prepares the audio.** The job starts in the `media` pool. A media worker
 claims it, copies the upload into a scratch directory of the job's own, probes it and converts
@@ -74,10 +140,13 @@ it to the recognition format (16 kHz mono FLAC) with ffmpeg running in the
 [media sandbox](../security/media-sandbox.md). It stores the result as a derived file (role
 `recognition`, `derived_from` the upload) and, in one transaction, writes the probe on the
 upload's row, adds the events `prepared` and `handed_over`, and moves the job to the
-`inference` pool with `status=queued`. That update is conditional on the worker still holding
-the claim, and it wakes the inference pool.
+inference pool of its plan with `status=queued`. Since 0.3.0 the probe also replaces the job's
+estimated `audio_ms` with the real duration, and the worker checks the tenant's daily and
+monthly audio quotas again with it: a job that no longer fits fails with the permanent code
+`quota_exceeded` (it can be retried later). That update is conditional on the worker still holding
+the claim, and it wakes that pool.
 
-A second job on the same upload finds the recognition copy and starts in the `inference` pool
+A second job on the same upload finds the recognition copy and starts in its inference pool
 directly. An inference worker that claims a job without a recognition copy hands it back to
 `media` without spending an attempt; a job that moves between pools more than four times fails
 with `handover_limit`.
@@ -125,7 +194,7 @@ sequenceDiagram
     A-->>C: 202 job queued
     M->>DB: claim, lease starts, stage converting
     M->>B: copy the input into the job's scratch directory
-    M->>M: probe; ffmpeg per output in the sandbox; probe, decode and check each output
+    M->>M: probe, then ffmpeg per output in the sandbox, then probe, decode and check each output
     M->>B: store the outputs
     M->>DB: job succeeded with result, output file rows (role converted), probe on the input, usage, outbox job.succeeded
 ```
@@ -154,10 +223,10 @@ sequenceDiagram
     A-->>C: 202 job queued
     M->>DB: claim, lease starts, stage editing
     M->>B: copy the input into the job's scratch directory
-    M->>M: ffmpeg decodes the stream to raw PCM; the worker edits the samples
-    M->>M: ffmpeg encodes from raw PCM; probe, decode and measure the output
+    M->>M: ffmpeg decodes the stream to raw PCM and the worker edits the samples
+    M->>M: ffmpeg encodes from raw PCM, then probe, decode and measure the output
     M->>B: store the output
-    M->>DB: one transaction: job succeeded with result, output file row (role edited), probe on the input, usage, outbox job.succeeded; with delete_source the tombstones and their receipt
+    M->>DB: one transaction: job succeeded with result, output file row (role edited), probe on the input, usage, outbox job.succeeded, with retime_transcript_id the new transcript, and with delete_source the tombstones and their receipt
     M->>B: with delete_source: remove the deleted files' blobs
     M->>DB: complete the receipt (how many went, when)
 ```
@@ -168,6 +237,38 @@ decodes to raw PCM and encodes from it; the ranges are applied in Python on the 
 transaction and their blobs removed right after it commits, as every deletion does: a blob that
 cannot be removed belongs to no live file, and the blob sweep removes it. A failed commit
 therefore never leaves a live file without its content.
+
+**Operations by transcript segment** (added in 0.3.0). An operation may name a transcript and
+its segment ids instead of a range. The API reads those segments' times at submit (the
+transcript must be on the edited file's timeline) and stores the resulting ranges on the job,
+with the segment ids as given and never their text; the media worker sees only ranges. Ranges
+count from the moment a player shows as 0, the timeline the transcripts use (`media/start.py`).
+
+**The output's transcript** (added in 0.4.0). With `retime_transcript_id` the media worker carries a
+transcript of the input onto the output's timeline (`workers/edit_transcript.py`,
+`transcript/retime.py`). The submit checks the transcript's row and its timeline, which it takes
+from the job that made it, so no document is parsed there. The worker checks the row before the
+tools start, parses the document once after them (32 MB of JSON at most), and checks
+and locks the row again in the finishing transaction, which stores the output and the new
+transcript together: a transcript deleted in between fails the job, and neither row nor blob
+stays. The new document is built field by field, not copied and cleaned, so a field nobody
+decided on is dropped. The old transcript is never changed; with `delete_source` it becomes a
+tombstone in the same transaction as the source.
+
+**Time maps across a chain** (added in 0.3.0). Every conversion and edit stores the map of its
+output's time to its input's time on its job record (`result.time_map`).
+`GET /v1/edits/{id}/time-map?relative_to=<file>` composes them: from the edit's input it walks
+back through the succeeded jobs that wrote each `converted` or `edited` file, at most 32 steps,
+and composes their maps in order. Recognition copies are not part of a chain. Since the maps come
+from job records, a chain survives the deletion of its files, but ends where a job record is
+gone.
+
+```mermaid
+flowchart RL
+  O["edit output"] -->|"map of edit 2"| E1["edited file"]
+  E1 -->|"map of edit 1"| C["converted file"]
+  C -->|"map of the conversion"| U["upload<br/>(relative_to)"]
+```
 
 ## After the job: webhooks and expiry
 

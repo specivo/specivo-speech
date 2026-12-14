@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from specivo_speech.blob import keys
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.tenant import TenantContext
 
 _log = logging.getLogger("blob")
@@ -144,6 +145,11 @@ class BlobStore(ABC):
         with self.open(key) as stream:
             return stream.read()
 
+    def read_head(self, key: str, size: int) -> bytes:
+        """The first ``size`` bytes of the blob (fewer when it is shorter), without reading or
+        fetching the rest."""
+        return self._read_head(keys.validate(key), size)
+
     def stat(self, key: str) -> BlobInfo | None:
         return self._stat(keys.validate(key))
 
@@ -216,6 +222,13 @@ class BlobStore(ABC):
     @abstractmethod
     def _open(self, key: str) -> BinaryIO: ...
 
+    def _read_head(self, key: str, size: int) -> bytes:
+        head = b""
+        with self._open(key) as stream:
+            while len(head) < size and (data := stream.read(size - len(head))):
+                head += data
+        return head
+
     @abstractmethod
     def _stat(self, key: str) -> BlobInfo | None: ...
 
@@ -253,6 +266,9 @@ class TenantBlobs:
     def read_bytes(self, key: str) -> bytes:
         return self.store.read_bytes(self._own(key))
 
+    def read_head(self, key: str, size: int) -> bytes:
+        return self.store.read_head(self._own(key), size)
+
     def stat(self, key: str) -> BlobInfo | None:
         return self.store.stat(self._own(key))
 
@@ -273,7 +289,7 @@ class TenantBlobs:
                 self.delete(key)
                 removed += 1
             except Exception as exc:
-                _log.warning("Could not remove a blob of tenant %s: %s", self.tenant.tenant_id, str(exc).strip()[:200])
+                _log.warning("Could not remove a blob of tenant %s: %s", self.tenant.tenant_id, safe_error(exc))
         return removed
 
     def presign_get(self, key: str, ttl_secs: int, download_name: str = "download") -> str | None:

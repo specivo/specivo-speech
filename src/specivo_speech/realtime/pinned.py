@@ -20,11 +20,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.settings import RealtimeSettings, load_engine_settings
 from specivo_speech.realtime import routing
-from specivo_speech.realtime.service import RecognizeService, model_entry, recognize_capable
+from specivo_speech.realtime.service import Recognizer, RecognizeService, model_entry, recognize_capable
 from specivo_speech.registry.catalogue import ModelEntry
+
+if TYPE_CHECKING:
+    from specivo_speech.engines.pool import ModelPool
 
 log = logging.getLogger("realtime.pinned")
 
@@ -97,10 +102,13 @@ class PinnedModels:
             try:
                 self._prepare()
             except Exception as exc:
-                # the pool names the daemon's setting; on this worker it is REALTIME_MODELS
+                # The whole message, unlike a log line: only a key with the `operator` scope reads
+                # it (``realtime.status``), and it is set at the start, before any client's input.
+                # The pool names the daemon's setting; on this worker it is REALTIME_MODELS
                 message = str(exc).replace("WARM_MODELS:", "REALTIME_MODELS:")
                 self._load_error = f"{type(exc).__name__}: {message}"
-                log.error("Pinned models failed to load: %s", self._load_error, exc_info=exc)
+                why = safe_error(exc).replace("WARM_MODELS:", "REALTIME_MODELS:")
+                log.error("Pinned models failed to load: %s", why, exc_info=exc)
                 return
         for service in self.services.values():
             service.load_and_warm_up()
@@ -163,10 +171,30 @@ def build(cfg: RealtimeSettings) -> PinnedModels:
         warm=ids,
         whisper_batch_size=1,  # a window at a time
     )
-    services = [
-        RecognizeService(
-            PooledRecognizer(pool, entry), cfg.max_waiting, cfg.wait_secs, cfg.max_seconds, cfg.window_secs
-        )
-        for entry in entries
-    ]
+    services = [_service(PooledRecognizer(pool, entry), cfg) for entry in entries]
     return PinnedModels(services, entries, prepare=pool.load_warm, device=cfg.device, shared_gate=cfg.shared_gate)
+
+
+def _service(recognizer: Recognizer, cfg: RealtimeSettings) -> RecognizeService:
+    return RecognizeService(recognizer, cfg.max_waiting, cfg.wait_secs, cfg.max_seconds, cfg.window_secs)
+
+
+def build_shared(cfg: RealtimeSettings, pool: ModelPool) -> PinnedModels | None:
+    """Recognize on the model pool of the batch worker in the same process (the local
+    profile). ``REALTIME_MODELS`` names the models as on a realtime worker: they are among the
+    pool's warm models, and the caller warms them up (``load_and_warm_up``). Without it every
+    installed model that can recognize is offered at once and loads with its first call; None
+    when there is none."""
+    from specivo_speech.realtime.recognizers import CONVERTERS, SharedRecognizer
+
+    if cfg.names_models:
+        entries = [model_entry(model_id) for model_id in cfg.pinned_model_ids()]
+    else:
+        entries = [e for e in pool.loadable_entries() if e.adapter in CONVERTERS and recognize_capable(e.id)]
+    if not entries:
+        return None
+    services = [_service(SharedRecognizer(pool, entry), cfg) for entry in entries]
+    if not cfg.names_models:
+        for service in services:
+            service.mark_ready()
+    return PinnedModels(services, entries, device=pool.device, shared_gate=cfg.shared_gate)

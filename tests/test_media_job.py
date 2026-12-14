@@ -14,15 +14,19 @@ from pathlib import Path
 import pytest
 import soundfile
 from httpx import AsyncClient
+from sqlalchemy import update
 
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core.errors import MEDIA_REFUSALS
 from specivo_speech.core.ids import new_id
+from specivo_speech.core.settings import MediaSettings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.queue.config import QueueConfig
+from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import files, job_events, jobs, workers
+from specivo_speech.store.repos import audit, files, job_events, jobs, workers
+from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.workers.daemon import Worker
 from tests import helpers, media_samples
 from tests.conftest import Tenant, auth_headers
@@ -233,7 +237,11 @@ def test_hand_over_is_only_for_the_claiming_worker(north: Tenant, tmp_path: Path
         file = files.create(
             conn, north.context, files.NewFile(id=new_id(), blob_key=f"t/{north.id}/x", size=1, sha256="0" * 64)
         )
-        jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, input_file_id=file.id, pool="media"))
+        jobs.create(
+            conn,
+            north.context,
+            jobs.NewJob(id=new_id(), request={}, input_file_id=file.id, pool="media", trace_parent=None),
+        )
     job = helpers.claim(pools=("media",))
     tenant = TenantContext(job.tenant_id)
     with begin() as conn:
@@ -344,7 +352,7 @@ def test_a_job_moved_between_pools_too_often_fails(north: Tenant) -> None:
         file = files.create(
             conn, north.context, files.NewFile(id=new_id(), blob_key=f"t/{north.id}/x", size=1, sha256="0" * 64)
         )
-        jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, input_file_id=file.id))
+        jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, input_file_id=file.id, trace_parent=None))
     pool = "media"
     for _ in range(pools.MAX_HANDOVERS):
         job = helpers.claim(pools=(pool,))
@@ -391,6 +399,23 @@ async def test_a_crashed_tool_fails_the_job_at_once_with_a_warning(
     warning = [r for r in caplog.records if r.levelname == "WARNING" and "crashed" in r.getMessage()]
     assert len(warning) == 1 and str(job.id) in warning[0].getMessage() and file_id in warning[0].getMessage()
     assert "t.wav" not in warning[0].getMessage()
+
+
+async def test_a_tool_killed_for_its_limit_is_in_the_audit_log(
+    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from specivo_speech.media import runner
+
+    real = runner._Run._judge
+    monkeypatch.setattr(runner._Run, "_judge", lambda self, _, result: real(self, runner.RunResult.MEMORY, result))
+    store = helpers.store_of(test_settings)
+    _, job_id = await _submit(client, media_samples.tone(tmp_path / "t.wav", secs=1).read_bytes(), "secret-name.wav")
+    assert _worker(store, ("media",)).round(threading.Event())
+    assert _job(north, job_id).error["code"] == "media_limit_exceeded"
+    with guard.unguarded(), begin() as conn:
+        [row] = audit.page(conn, audit.AuditFilter(action="media.tool_killed"), 10)
+    assert (row.tenant_id, row.target_kind, row.target_id) == (north.id, "job", job_id)
+    assert row.details == {"limit": "memory"} and "secret-name" not in repr(row)
 
 
 async def test_a_tool_killed_from_outside_is_retried_once_then_media_failed(
@@ -543,7 +568,9 @@ def _file_with_copy(store: BlobStore, tenant: Tenant) -> tuple[uuid.UUID, uuid.U
 def _queued_job(tenant: Tenant, input_file_id: uuid.UUID) -> uuid.UUID:
     job_id = new_id()
     with begin() as conn:
-        jobs.create(conn, tenant.context, jobs.NewJob(id=job_id, request={}, input_file_id=input_file_id))
+        jobs.create(
+            conn, tenant.context, jobs.NewJob(id=job_id, request={}, input_file_id=input_file_id, trace_parent=None)
+        )
     return job_id
 
 
@@ -792,15 +819,26 @@ async def test_a_probe_past_the_audio_quota_fails_the_job(
         assert files.recognition_copy(conn, north.context, job.input_file_id) is None
 
 
+@pytest.mark.parametrize(
+    ("limit", "value"), [("TENANT_AUDIO_HOURS_PER_MONTH", "1"), ("TENANT_MAX_QUEUED_AUDIO_HOURS", "0.0003")]
+)
 async def test_the_deployment_default_applies_in_the_media_worker(
-    client: AsyncClient, north: Tenant, test_settings, tmp_path: Path
+    client: AsyncClient,
+    north: Tenant,
+    test_settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+    value: str,
 ) -> None:
     from specivo_speech.store.repos import usage
 
     store = helpers.store_of(test_settings)
     _, job_id = await _submit(client, media_samples.video(tmp_path / "clip.mp4").read_bytes())
-    with begin(north.context) as conn:
+    with guard.unguarded(), begin(north.context) as conn:
         usage.add(conn, north.context, usage.Usage(kind="transcription", audio_ms=3_600_000))
-    policy = MediaPolicy(tenant_audio_hours_per_month=1)
+        conn.execute(update(jobs_table).where(jobs_table.c.id == uuid.UUID(job_id)).values(audio_ms=0))
+    monkeypatch.setenv(limit, value)
+    policy = MediaPolicy.from_settings(MediaSettings())
     assert _worker(store, ("media",), policy=policy).round(threading.Event())
     assert _job(north, job_id).error["code"] == "quota_exceeded"

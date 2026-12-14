@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated
 
 from pydantic import Field
 from pydantic.json_schema import SkipJsonSchema
@@ -21,22 +21,32 @@ from specivo_speech.api.v1.schemas.common import (
     RequestModel,
     ResponseModel,
     WebhookEndpointId,
+    no_default,
     open_string,
 )
+from specivo_speech.api.v1.schemas.output_formats import FORMAT_TEXT, CustomFormat, CustomFormatSettings
 from specivo_speech.core import edits
 from specivo_speech.core.conversions import MAX_STREAM_INDEX, Channels, Container
 from specivo_speech.core.edits import Action
+from specivo_speech.core.output_formats import CUSTOM
 
 ACTION_TEXT = (
     "`silence` (default): the range becomes digital silence, the length is kept. `beep`: the range becomes a "
     "tone, the length is kept. `cut`: the range is removed; everything after it moves earlier."
 )
+CHANNELS_TEXT = (
+    "`keep` (default): the source's channels, at most 2 for a lossy codec and 8 for a lossless one. `mono`: mixed down "
+    "to one. `split` (added in 0.4.0): one mono output per channel of the stream (at most 8, else the job fails with "
+    "`too_many_channels`), in channel order. The same ranges are applied to every channel, each output is checked on "
+    "its own, and when one fails its check the job fails without any output."
+)
 OUTPUT_TEXT = (
     "The output's format: `same` (default) keeps the source's codec where the service encodes it (Opus: "
     "`playback` in WebM from Matroska or WebM, else Ogg; AAC: `playback-aac`) and is lossless `archive` FLAC "
     "for anything else; or a conversion preset (`playback`, `playback-aac`, `recognition`, `archive`). A preset "
-    "name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, or "
-    "`mono`; recognition audio is mono). Opus is written in VoIP mode. The output is audio only."
+    "name, or an object with `preset`, `container` (`playback` only) and `channels` (`keep`, the default, `mono` or, "
+    "since 0.4.0, `split`; recognition audio is mono), or since 0.4.0 one with `format` and `channels`. "
+    "Opus is written in VoIP mode. The output is audio only."
 )
 PAD_TEXT = (
     f"0 to {edits.MAX_PAD_MS}, default 0. Widens every range on both sides, never past the recording's ends and "
@@ -53,7 +63,19 @@ DELETE_SOURCE_TEXT = (
     "job succeeds, with every file that holds its audio (its recognition audio, its conversions); the edit's own "
     "output stays. Only for an uploaded file (`role: source`), else 422 `invalid_params`. "
     "`result.deletion_receipt` says what went. When another queued or running job reads one of those files, "
-    "nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`."
+    "nothing is deleted: `result.source_deleted` is false and the job has the warning `source_in_use`. With "
+    "`retime_transcript_id` that transcript is deleted too, or kept with the file; other transcripts of the file stay."
+)
+RETIME_TEXT = (
+    "A transcript of this file (its `source.timeline.file_id`). The job then also makes a new transcript, on the "
+    "output's timeline and without what was said in the edited ranges (`result.retimed_transcript_id`); the given one "
+    "does not change. A word that overlaps an applied range at all is removed. A segment that a range touches, or may "
+    "touch, and whose words have no usable times is kept whole: it gets the flag `edited_range_overlap` and the job "
+    "the warning `text_not_trimmed`. An unknown or deleted transcript, or one of another file, or a `stream` other "
+    "than 0: 422 `invalid_params`; "
+    "larger than 32 MB of JSON, or than the deployment reads: 413 `too_large`. With `channels: split` there is one new "
+    "transcript: the outputs share their timeline, its `source.timeline.file_id` names the first, and it is "
+    "taken here and in `operations[].transcript_id` for every one of them. Added in 0.4.0."
 )
 
 
@@ -65,23 +87,18 @@ SEGMENTS_TEXT = (
 )
 
 
-def _no_default(schema: dict[str, Any]) -> None:
-    """An optional integer without a null in the document (it was required before 0.3.0)."""
-    schema.pop("default", None)
-
-
 class EditOperation(RequestModel):
     """One range of the source, in milliseconds of the file given; or (since 0.3.0) segments
     of a transcript of it."""
 
     action: Action = Field(default=Action.SILENCE, description=ACTION_TEXT)
     start_ms: Annotated[int, Field(ge=0, le=edits.MAX_MS - 1)] | SkipJsonSchema[None] = Field(
-        default=None, description="Start, inclusive. Required without `segment_ids`.", json_schema_extra=_no_default
+        default=None, description="Start, inclusive. Required without `segment_ids`.", json_schema_extra=no_default
     )
     end_ms: Annotated[int, Field(ge=1, le=edits.MAX_MS)] | SkipJsonSchema[None] = Field(
         default=None,
         description="End, exclusive; after `start_ms`. Required without `segment_ids`.",
-        json_schema_extra=_no_default,
+        json_schema_extra=no_default,
     )
     segment_ids: list[Annotated[int, Field(ge=0)]] | None = Field(
         default=None, min_length=1, max_length=edits.MAX_OPERATIONS, description=SEGMENTS_TEXT
@@ -100,8 +117,11 @@ class BeepOptions(RequestModel):
 
 class EditOutput(RequestModel):
     preset: str = open_string(edits.OUTPUT_PRESETS, OUTPUT_TEXT, default=edits.SAME)
+    format: CustomFormat | None = Field(
+        default=None, description=FORMAT_TEXT + " Not next to a `preset`, `same` included."
+    )
     container: Container | None = Field(default=None, description="`playback` only: `webm` (default) or `ogg`.")
-    channels: Channels | None = Field(default=None, description="`keep` (default) or `mono`.")
+    channels: Channels | None = Field(default=None, description=CHANNELS_TEXT)
 
 
 class EditOptions(RequestModel):
@@ -116,6 +136,7 @@ class EditOptions(RequestModel):
         default=0, ge=0, le=MAX_STREAM_INDEX, description="Which audio stream, counting audio streams only, from 0."
     )
     delete_source: bool = Field(default=False, description=DELETE_SOURCE_TEXT)
+    retime_transcript_id: uuid.UUID | None = Field(default=None, description=RETIME_TEXT)
     priority: int = Field(
         default=5,
         ge=0,
@@ -156,7 +177,12 @@ class EditBeep(ResponseModel):
 
 
 class EditOutputSettings(ResponseModel):
-    preset: str = open_string(edits.OUTPUT_PRESETS, OUTPUT_TEXT)
+    preset: str = open_string(
+        (*edits.OUTPUT_PRESETS, CUSTOM), OUTPUT_TEXT + " `custom`: the `format` (added in 0.4.0)."
+    )
+    format: CustomFormatSettings | None = Field(
+        default=None, description="The custom format, with `preset: custom`. Added in 0.4.0."
+    )
     container: str | None = open_string(Container, "`playback`: the container asked for.", default=None)
     channels: str | None = open_string(Channels, "The channels asked for; null: the default.", default=None)
 
@@ -177,10 +203,14 @@ class EditSettings(ResponseModel):
     output: EditOutputSettings
     stream: int
     delete_source: bool
+    retime_transcript_id: uuid.UUID | None = Field(
+        default=None, description="The transcript to carry onto the output's timeline, as submitted. Added in 0.4.0."
+    )
 
 
 class EditVerification(ResponseModel):
-    """What the check of the output measured. Added in 0.2.0."""
+    """What the check of the output measured; with several outputs (`channels: split`) each was checked on its own and
+    this is the worst of them. Added in 0.2.0."""
 
     silence_max_dbfs: float = Field(description="The threshold: no sample of a silenced window peaks above it.")
     silence_peak_dbfs: float | None = Field(
@@ -202,14 +232,14 @@ class DeletionReceipt(ResponseModel):
         ("api", "delete_source", "retention", "job_delete", "expiry", "purge"),
         "`api`: `DELETE /v1/files/{id}` or `DELETE /v1/transcripts/{id}`; `delete_source`: an edit; "
         "`retention`: a job's `retention.source: delete_on_success`; `job_delete`: `DELETE /v1/jobs/{id}` "
-        "(its outputs); `expiry`: the housekeeper, at the expiry (`expires_at`) of files, transcripts or job "
-        "records; `purge`: the tenant's purge by the operator.",
+        "(its outputs; since 0.4.0 its transcript too, on a receipt of its own); `expiry`: the housekeeper, at the "
+        "expiry (`expires_at`) of files, transcripts or job records; `purge`: the tenant's purge by the operator.",
     )
     file_ids: list[uuid.UUID] = Field(
         description="The files marked deleted: the one asked for first, then those that held the same audio."
     )
     key_id: uuid.UUID | None = Field(description="The key that asked, when a request did.")
-    job_id: uuid.UUID | None = Field(description="The job that deleted them, or whose outputs they were.")
+    job_id: uuid.UUID | None = Field(description="The job that deleted them, or whose outputs or transcript they were.")
     blobs: int = Field(description="Stored contents to remove.")
     blobs_removed: int = Field(
         description="Removed when the receipt was completed; fewer than `blobs`: the rest is removed by the "
@@ -218,7 +248,7 @@ class DeletionReceipt(ResponseModel):
     deleted_at: datetime = Field(description="When the files were marked deleted.")
     completed_at: datetime | None = Field(description="When the blob removal ended; null while it runs.")
     transcript_ids: list[uuid.UUID] = Field(
-        default_factory=list, description="The transcripts deleted (their rows stay as tombstones)."
+        default_factory=list, description="The transcripts deleted (their rows stay as tombstones while the job does)."
     )
     job_ids: list[uuid.UUID] = Field(default_factory=list, description="The job records deleted by expiry.")
     counts: dict[str, int] | None = Field(

@@ -2,9 +2,10 @@
 # this host. It runs only after speech-gpu.service ended on its own with exit code 0
 # (the marker file), never after a stop, a redeploy or a failure.
 #
-# The default below powers the machine off, which on most cloud providers stops the
-# billing of a stopped instance (check yours: some bill until the instance is deleted).
-# Replace it to suit: call your provider's CLI to stop the instance, scale a group to
+# The default below powers the machine off. Check your provider's billing first: some bill a
+# powered-off machine until it is deleted. If yours does, the action must delete the machine
+# through the provider's API or CLI, with the models kept on a separate volume or in a snapshot.
+# Replace it to suit: call the provider's CLI to stop or delete the instance, scale a group to
 # zero, or only log the event. Starting the machine again when work arrives is the job of
 # a scaler outside the service: it can read speech_jobs_queued from the metrics endpoint
 # or GET /v1/admin/status of the always-on deployment.

@@ -39,6 +39,20 @@ def known_values(values: Iterable[str] | type[StrEnum]) -> dict[str, Any]:
     return {"x-known-values": [str(v) for v in values]}
 
 
+def no_default(schema: dict[str, Any]) -> None:
+    """``json_schema_extra`` of a request field that was required once: with ``SkipJsonSchema[None]``
+    it is optional in the document and nothing else of it changed."""
+    schema.pop("default", None)
+
+
+def not_null(schema: dict[str, Any]) -> None:
+    """``json_schema_extra`` of a ``X | None`` request field that was required once: the document
+    shows it as before, only optional. (``SkipJsonSchema[None]`` would do, but an error of such a
+    union names its members: ``preset.none``.)"""
+    no_default(schema)
+    schema.update(next(one for one in schema.pop("anyOf") if one.get("type") != "null"))
+
+
 def open_string(values: Iterable[str] | type[StrEnum], description: str, **kwargs: Any) -> Any:
     """A response field that is a string from a list that grows."""
     return Field(

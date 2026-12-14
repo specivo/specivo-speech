@@ -47,11 +47,11 @@ FROM build-base AS build-api
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra server --extra s3 --extra media
+    uv sync --frozen --no-install-project --extra server --extra s3 --extra otel --extra media
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra server --extra s3 --extra media
+    uv sync --frozen --no-editable --extra server --extra s3 --extra otel --extra media
 
 FROM build-base AS build-cpu
 # The engine extra of the CPU image: daemon-cpu (the default: WhisperX, pyannote,
@@ -62,26 +62,27 @@ ARG CPU_ENGINE_EXTRA=daemon-cpu
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
+    uv sync --frozen --no-install-project --extra server --extra s3 --extra otel --extra "${CPU_ENGINE_EXTRA}"
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra server --extra s3 --extra "${CPU_ENGINE_EXTRA}"
+    uv sync --frozen --no-editable --extra server --extra s3 --extra otel --extra "${CPU_ENGINE_EXTRA}"
 
 FROM build-base AS build-cuda
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-install-project --extra daemon --extra s3
+    uv sync --frozen --no-install-project --extra daemon --extra s3 --extra otel
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --extra daemon --extra s3
+    uv sync --frozen --no-editable --extra daemon --extra s3 --extra otel
 
 # ---------------------------------------------------------------------------
 # Runtime base: ffmpeg, curl for health checks, a non-root user, data directories.
 # Named volumes mounted on /data/* inherit the ownership; /data/scratch (mode 0700) is
-# the media worker's scratch volume. /models is the mount point of the models
+# the media worker's scratch volume, /data/pgbouncer (0700) the volume that migrate writes
+# PgBouncer's auth_file into (compose.pgbouncer.yml). /models is the mount point of the models
 # directory: a bind mount keeps the host directory's own ownership, so the host
 # directory must belong to uid 10005 (the processes check it at start).
 # ---------------------------------------------------------------------------
@@ -97,9 +98,9 @@ RUN python -m pip uninstall -y --no-input pip \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10005 app \
     && useradd -u 10005 -g 10005 -d /home/app -m app \
-    && mkdir -p /data/blobs /data/scratch /models \
+    && mkdir -p /data/blobs /data/scratch /data/pgbouncer /models \
     && chown -R 10005:10005 /data /home/app /models \
-    && chmod 0700 /data/scratch
+    && chmod 0700 /data/scratch /data/pgbouncer
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     HOME=/home/app \

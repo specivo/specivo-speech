@@ -19,13 +19,14 @@ from __future__ import annotations
 import bisect
 import re
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from specivo_speech.core import models_dir
 from specivo_speech.core.settings import EngineSettings, load_engine_settings
 from specivo_speech.engines import batching, recognition_audio
 from specivo_speech.engines.memory import free_device_memory, out_of_memory_as_exhausted
+from specivo_speech.engines.turns import FairLock
 from specivo_speech.engines.versions import library_version
 from specivo_speech.registry import installed
 from specivo_speech.stages.protocols import ModelEntry, StageContext
@@ -115,11 +116,16 @@ def _load_backend(model: ModelEntry, device: str) -> GigaAMBackend:
     import gigaam  # import-guarded: only reached when the package exists
     import torch
 
+    torch_device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
+    return _load_model(gigaam.load_model, model, torch_device)
+
+
+def _load_model(load_model: Any, model: ModelEntry, torch_device: str) -> GigaAMBackend:
+    """Apart from the import, whose frames stay alive (see ``engines.whisper._load_backend``)."""
     settings = load_engine_settings()
     root = checkpoint_dir(model, settings)
-    torch_device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
     with models_dir.loading(f"GigaAM model {model.id}", model.id, settings):
-        loaded = gigaam.load_model(checkpoint_name(model), device=torch_device, download_root=root)
+        loaded = load_model(checkpoint_name(model), device=torch_device, download_root=root)
     return _Model(loaded, torch_device)
 
 
@@ -132,6 +138,8 @@ class GigaAMRecognizer:
     batch_size: int | None = None
     _model: GigaAMBackend | None = None
     _languages: tuple[str, ...] = ("ru",)
+    # Held around each call of the model (``engines.turns``).
+    _turn: FairLock = field(default_factory=FairLock)
 
     def info(self) -> AdapterInfo:
         return AdapterInfo(name="gigaam", library="gigaam", version=library_version("gigaam"))
@@ -171,7 +179,7 @@ class GigaAMRecognizer:
         for batch in batching.by_length(chunks, size):
             ctx.check()
             pieces = [recognition_audio.read_pcm(audio.path, c.start_ms, c.end_ms) for c in batch]
-            with out_of_memory_as_exhausted("recognising", batch_size=len(batch)):
+            with self._turn, out_of_memory_as_exhausted("recognising", batch_size=len(batch)):
                 results = model.recognize(pieces, True)
             for chunk, heads in zip(batch, results, strict=True):
                 yield _chunk_result(chunk, heads, chunk.language or self._languages[0])
@@ -179,7 +187,9 @@ class GigaAMRecognizer:
     def recognize_heads(self, pcm: Any, word_timestamps: bool = False) -> Heads:
         """Up to one model window (about 25 s) of samples held in memory, for the realtime
         worker, which never writes audio to disk."""
-        return self._loaded().recognize([pcm], word_timestamps)[0]
+        model = self._loaded()
+        with self._turn:
+            return model.recognize([pcm], word_timestamps)[0]
 
 
 def _chunk_result(chunk: Chunk, heads: Heads, language: str) -> RecognizedChunk:

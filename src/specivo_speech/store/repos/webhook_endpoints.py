@@ -188,6 +188,15 @@ class Health:
     disabled: bool
 
 
+@cross_tenant
+def forget_failures(conn: Connection, tenant_id: uuid.UUID) -> int:
+    """Clear ``failing_since`` of the tenant's endpoints, when it is activated again: nothing
+    was sent while it was suspended, so that time says nothing about its receivers, and the
+    first failure after it must not turn an endpoint off. Returns how many had one."""
+    stmt = update(_T).where(_T.c.tenant_id == tenant_id, _T.c.failing_since.is_not(None)).values(failing_since=None)
+    return conn.execute(stmt).rowcount
+
+
 @tenant_scoped
 def record_health(
     conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID, *, ok: bool, disable_after_secs: float

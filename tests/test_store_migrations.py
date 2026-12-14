@@ -8,21 +8,27 @@ nullability. Alembic's own comparison runs as well; the catalog test is the stri
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 
+import psycopg
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import Engine, event, inspect, text
+from sqlalchemy import Engine, event, insert, inspect, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
 from specivo_speech.store import guard, migrate
 from specivo_speech.store.engine import make_sync_engine
 from specivo_speech.store.tables import metadata
-from tests.conftest import database_settings, reset_schema
+from tests.conftest import database_settings, make_direct_engine, reset_schema
+
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
 
 # The newest revision.
-HEAD = "0009_worker_encoders"
+HEAD = "0016_webhook_follow_ups"
 
 CATALOG = {
     "constraints": """
@@ -100,6 +106,7 @@ def test_create_all_and_the_migrations_build_the_same_catalog(two_schemas: tuple
     assert ("jobs", storage) in actual["storage"]
 
 
+@pytest.mark.both_dialects
 def test_alembic_finds_no_difference(store_engines: Engine) -> None:
     with guard.unguarded(), store_engines.connect() as conn:
         diff = compare_metadata(MigrationContext.configure(conn, opts={"compare_type": True}), metadata)
@@ -145,7 +152,9 @@ def test_concurrent_migrations_wait_for_each_other(store_engines: Engine) -> Non
     import sys
     import time
 
-    lock_engine = make_sync_engine(database_settings(), poolclass=NullPool)
+    # The test's own session lock on the database itself: behind a transaction pooler the
+    # migrating processes go through the pooler, the holder never does.
+    lock_engine = make_direct_engine()
     procs: list[subprocess.Popen] = []
     try:
         migrate.downgrade(store_engines, "base")
@@ -191,17 +200,7 @@ def test_a_role_without_ddl_rights_starts_when_migrations_are_off(store_engines:
     with guard.unguarded(), store_engines.begin() as conn:
         for sql in admin_sql:
             conn.execute(text(sql))
-    from specivo_speech.core.settings import DatabaseSettings
-    from tests.conftest import TEST_PG_HOST, TEST_PG_PORT
-
-    settings = DatabaseSettings(
-        ENVIRONMENT="development",
-        POSTGRES_HOST=TEST_PG_HOST,
-        POSTGRES_PORT=TEST_PG_PORT,
-        POSTGRES_USER=role,
-        POSTGRES_PASSWORD=password,
-        POSTGRES_DB="transcribe",
-    )
+    settings = database_settings(role, password)
     limited = make_sync_engine(settings, poolclass=NullPool)
     try:
         migrate.prepare_schema(False, limited)
@@ -215,10 +214,15 @@ def test_a_role_without_ddl_rights_starts_when_migrations_are_off(store_engines:
             conn.execute(text(f"DROP ROLE {role}"))
 
 
+@pytest.mark.both_dialects
 def test_the_migration_command(store_engines: Engine, capsys, monkeypatch) -> None:
     from specivo_speech.cli.migrate import main
+    from specivo_speech.store import engine as store_engine
 
-    monkeypatch.setattr(migrate, "_engine", lambda engine: (store_engines, False))
+    monkeypatch.setattr(migrate, "_engine", lambda engine, migration=True: (store_engines, False))
+    # The command switches the process to the migration engine: the test's, restored after.
+    monkeypatch.setattr(store_engine, "make_migration_engine", lambda settings=None: store_engines)
+    monkeypatch.setattr(store_engine, "_sync", store_engine._sync)
     assert main(["--status"]) == 0
     assert f"head:    {HEAD}" in capsys.readouterr().out
     assert main(["--to", "nope"]) == 1
@@ -488,6 +492,156 @@ def test_the_webhook_routing_revision_upgrades_and_downgrades_with_data(store_en
             for table in ("webhook_endpoints", "jobs", "outbox_events"):
                 assert conn.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 1  # noqa: S608
         migrate.move_to(HEAD, store_engines)
+        assert migrate.current_revision(store_engines) == HEAD
+    finally:
+        reset_schema(store_engines)
+
+
+@pytest.mark.both_dialects
+def test_the_parking_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0013 on a database of 0012 with queued jobs of a suspended and of an active tenant: only
+    the first is parked, and its ``run_after`` stays; the downgrade drops the columns and the
+    calls in flight and keeps the jobs; the upgrade parks again."""
+    from specivo_speech.core.ids import new_id
+    from specivo_speech.store.repos._rows import identity
+    from specivo_speech.store.tables import jobs as jobs_table
+    from specivo_speech.store.tables import recognize_calls
+    from specivo_speech.store.tables import tenants as tenants_table
+    from specivo_speech.store.types import utc_after
+
+    ids = {"suspended": new_id(), "active": new_id()}
+    columns = (jobs_table.c.tenant_id, jobs_table.c.run_after, jobs_table.c.parked_at, jobs_table.c.reserved_bytes)
+    try:
+        with guard.unguarded(), store_engines.begin() as conn:
+            for status, tenant_id in ids.items():
+                conn.execute(insert(tenants_table).values(**identity(tenant_id), name=status, status=status))
+                conn.execute(
+                    insert(jobs_table).values(
+                        **identity(new_id()),
+                        tenant_id=tenant_id,
+                        type="conversion",
+                        request={},
+                        run_after=utc_after(600),
+                        reserved_bytes=1000,
+                    )
+                )
+            before = dict(conn.execute(select(jobs_table.c.tenant_id, jobs_table.c.run_after)).tuples().all())
+            conn.execute(
+                insert(recognize_calls).values(
+                    id=new_id(), tenant_id=ids["active"], audio_ms=1, expires_at=utc_after(60)
+                )
+            )
+        migrate.downgrade(store_engines, "0012_service_leases")
+        assert "recognize_calls" not in _tables(store_engines)
+        with store_engines.connect() as conn:
+            names = {column["name"] for column in inspect(conn).get_columns("jobs")}
+        assert not {"parked_at", "reserved_bytes"} & names
+        migrate.move_to(HEAD, store_engines)
+        with guard.unguarded(), store_engines.connect() as conn:
+            rows = {row.tenant_id: row for row in conn.execute(select(*columns))}
+        assert {tenant: row.run_after for tenant, row in rows.items()} == before
+        assert rows[ids["suspended"]].parked_at is not None and rows[ids["active"]].parked_at is None
+        with guard.unguarded(), store_engines.connect() as conn:
+            suspended = conn.execute(select(tenants_table.c.updated_at).where(tenants_table.c.name == "suspended"))
+            assert rows[ids["suspended"]].parked_at == suspended.scalar_one()  # since its suspension
+        assert all(row.reserved_bytes is None for row in rows.values())
+    finally:
+        reset_schema(store_engines)
+
+
+def test_the_wait_for_the_database_says_why(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    def down(migrate_on_start: bool) -> None:
+        raise OperationalError(
+            "SELECT 1", {}, psycopg.OperationalError("connection to marker failed: Connection refused")
+        )
+
+    monkeypatch.setattr(migrate, "prepare_schema", down)
+    caplog.set_level("INFO")
+    why = "OperationalError (OperationalError, connection_refused)"
+    with pytest.raises(migrate.MigrationError) as raised:
+        migrate.wait_for_schema(True, threading.Event(), max_wait_secs=0.05)
+    assert str(raised.value) == f"PostgreSQL not ready after 0s: {why}"
+    assert "Waiting for PostgreSQL" in caplog.text and why in caplog.text and "marker" not in caplog.text
+
+
+@pytest.mark.both_dialects
+def test_the_audit_hardening_revision_upgrades_and_downgrades_with_rows(store_engines: Engine) -> None:
+    """0015 on a database of 0014 with audit rows: those of ``cli`` stay, and only a purged
+    tenant's rows lose their address. The downgrade keeps the rows."""
+    from specivo_speech.core.ids import new_id
+    from specivo_speech.store.repos._rows import identity
+    from specivo_speech.store.tables import audit_log
+    from specivo_speech.store.tables import tenants as tenants_table
+
+    ids = {"deleted": new_id(), "active": new_id()}
+    read = select(audit_log.c.tenant_id, audit_log.c.actor_kind, audit_log.c.ip).order_by(audit_log.c.id)
+    try:
+        migrate.downgrade(store_engines, "0014_usage_sums_index")
+        with guard.unguarded(), store_engines.begin() as conn:
+            for status, tenant_id in ids.items():
+                conn.execute(insert(tenants_table).values(**identity(tenant_id), name=status, status=status))
+                for kind in ("cli", "key"):
+                    row = {"tenant_id": tenant_id, "actor_kind": kind, "action": "key.created", "ip": "192.0.2.7"}
+                    conn.execute(insert(audit_log).values(**row))
+        migrate.run_migrations(store_engines)
+        expected = [(ids["deleted"], "cli", None), (ids["deleted"], "key", None)]
+        expected += [(ids["active"], "cli", "192.0.2.7"), (ids["active"], "key", "192.0.2.7")]
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert [tuple(row) for row in conn.execute(read)] == expected
+        migrate.downgrade(store_engines, "0014_usage_sums_index")
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert [tuple(row) for row in conn.execute(read)] == expected
+            if store_engines.dialect.name == "postgresql":
+                left = "SELECT proname FROM pg_proc WHERE proname LIKE 'audit\\_%' ORDER BY 1"
+                assert conn.execute(text(left)).scalars().all() == ["audit_log_expire"]
+        migrate.run_migrations(store_engines)
+    finally:
+        reset_schema(store_engines)
+
+
+@pytest.mark.both_dialects
+def test_the_webhook_follow_ups_revision_upgrades_and_downgrades_with_data(store_engines: Engine) -> None:
+    """0016 on a database of 0015 with a file: it gets expiry notices as before, and a new file
+    without the field too; the downgrade drops the column and the buckets and keeps the files."""
+    from specivo_speech.core.ids import new_id
+    from specivo_speech.store.repos._rows import identity
+    from specivo_speech.store.tables import files, webhook_send_buckets
+    from specivo_speech.store.tables import tenants as tenants_table
+    from specivo_speech.store.types import utcnow
+
+    tenant_id, old, new = new_id(), new_id(), new_id()
+
+    def add_file(file_id, **values: object) -> None:
+        with guard.unguarded(), store_engines.begin() as conn:
+            row = {"tenant_id": tenant_id, "status": "ready", "blob_key": f"k/{file_id}", **values}
+            conn.execute(insert(files).values(**identity(file_id), **row))
+
+    try:
+        with guard.unguarded(), store_engines.begin() as conn:
+            conn.execute(insert(tenants_table).values(**identity(tenant_id), name="north"))
+        migrate.downgrade(store_engines, "0015_audit_hardening")
+        assert "webhook_send_buckets" not in _tables(store_engines)
+        add_file(old)
+        migrate.move_to(HEAD, store_engines)
+        add_file(new)
+        with guard.unguarded(), store_engines.begin() as conn:
+            assert dict(conn.execute(select(files.c.id, files.c.notify_before_expiry)).tuples().all()) == {
+                old: True,
+                new: True,
+            }
+            conn.execute(update(files).where(files.c.id == new).values(notify_before_expiry=False))
+            conn.execute(insert(webhook_send_buckets).values(tenant_id=tenant_id, full_at=utcnow()))
+        migrate.downgrade(store_engines, "0015_audit_hardening")
+        with store_engines.connect() as conn:
+            assert "notify_before_expiry" not in {c["name"] for c in inspect(conn).get_columns("files")}
+        assert "webhook_send_buckets" not in _tables(store_engines)
+        migrate.move_to(HEAD, store_engines)
+        with guard.unguarded(), store_engines.connect() as conn:
+            assert set(conn.execute(select(files.c.id, files.c.notify_before_expiry)).tuples()) == {
+                (old, True),
+                (new, True),
+            }
+            assert conn.execute(select(webhook_send_buckets)).first() is None
         assert migrate.current_revision(store_engines) == HEAD
     finally:
         reset_schema(store_engines)

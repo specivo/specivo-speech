@@ -9,7 +9,7 @@ the housekeeper's next sweep, so run ``--dry-run`` first and read it. Exit codes
 done, 1 the schema is not current or the database failed (what was done before stays
 done; run it again), 2 bad arguments or settings. Arguments are parsed
 before anything that needs the server extra is imported, so ``--help`` works on the
-base install. Connection settings: POSTGRES_*; periods: RETENTION_*.
+base install. Connection settings: DATABASE_*; periods: RETENTION_*.
 """
 
 from __future__ import annotations
@@ -118,10 +118,13 @@ def main(argv: list[str] | None = None) -> int:
 
     from specivo_speech.housekeeper import backfill
     from specivo_speech.store import migrate
+    from specivo_speech.store.errors import missing_privilege
 
     try:
         migrate.require_current_schema()
     except (migrate.MigrationError, SQLAlchemyError) as exc:
+        if missing_privilege(exc):
+            raise  # the command says which role it needs
         print(f"error: {str(exc).strip()[:500]}", file=sys.stderr)
         return 1
     report = backfill.BackfillReport(dry_run=args.dry_run)
@@ -130,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     except SQLAlchemyError as exc:
         report.complete = False
         print("\n".join(render(report)))
+        if missing_privilege(exc):
+            raise
         print(
             f"error: the run stopped: {str(exc).strip()[:500]}\n"
             "What is listed above was done (each page is committed); run the command again to finish.",

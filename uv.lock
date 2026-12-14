@@ -92,6 +92,18 @@ wheels = [
 ]
 
 [[package]]
+name = "aiosqlite"
+version = "0.21.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/13/7d/8bca2bf9a247c2c5dfeec1d7a5f40db6518f88d314b8bca9da29670d2671/aiosqlite-0.21.0.tar.gz", hash = "sha256:131bb8056daa3bc875608c631c678cda73922a2d4ba8aec373b19f18c17e7aa3", size = 13454, upload-time = "2025-02-03T07:30:16.235Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f5/10/6c25ed6de94c49f88a91fa5018cb4c0f3625f31d5be9f771ebe5cc7cd506/aiosqlite-0.21.0-py3-none-any.whl", hash = "sha256:2549cf4057f95f53dcba16f2b64e8e2791d7e1adedb13197dd8ed77bb226d7d0", size = 15792, upload-time = "2025-02-03T07:30:13.6Z" },
+]
+
+[[package]]
 name = "alembic"
 version = "1.18.4"
 source = { registry = "https://pypi.org/simple" }
@@ -2593,7 +2605,7 @@ wheels = [
 
 [[package]]
 name = "specivo-speech"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
@@ -2661,6 +2673,9 @@ gigaam = [
     { name = "torchaudio", version = "2.8.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' and extra != 'extra-14-specivo-speech-daemon') or (sys_platform == 'darwin' and extra == 'extra-14-specivo-speech-daemon-cpu') or (sys_platform == 'darwin' and extra == 'extra-14-specivo-speech-gigaam') or (sys_platform == 'darwin' and extra != 'extra-14-specivo-speech-daemon') or (extra == 'extra-14-specivo-speech-daemon' and extra == 'extra-14-specivo-speech-daemon-cpu') or (extra == 'extra-14-specivo-speech-daemon' and extra == 'extra-14-specivo-speech-gigaam')" },
     { name = "torchaudio", version = "2.8.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(platform_machine != 'aarch64' and sys_platform == 'linux' and extra != 'extra-14-specivo-speech-daemon') or (platform_python_implementation != 'CPython' and sys_platform == 'linux' and extra != 'extra-14-specivo-speech-daemon') or (sys_platform != 'darwin' and sys_platform != 'linux' and extra != 'extra-14-specivo-speech-daemon') or (extra == 'extra-14-specivo-speech-daemon' and extra == 'extra-14-specivo-speech-daemon-cpu') or (extra == 'extra-14-specivo-speech-daemon' and extra == 'extra-14-specivo-speech-gigaam')" },
 ]
+local = [
+    { name = "aiosqlite" },
+]
 media = [
     { name = "numpy" },
 ]
@@ -2683,6 +2698,7 @@ server = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiosqlite", marker = "extra == 'local'", specifier = "==0.21.0" },
     { name = "alembic", marker = "extra == 'server'", specifier = "==1.18.4" },
     { name = "boto3", marker = "extra == 's3'", specifier = "==1.44.18" },
     { name = "complexipy", marker = "extra == 'dev'", specifier = ">=9" },
@@ -2744,7 +2760,7 @@ requires-dist = [
     { name = "whisperx", marker = "extra == 'daemon-cpu'", specifier = "==3.8.5" },
     { name = "zstandard", specifier = "==0.25.0" },
 ]
-provides-extras = ["server", "media", "daemon", "daemon-cpu", "gigaam", "dev", "s3", "otel"]
+provides-extras = ["server", "local", "media", "daemon", "daemon-cpu", "gigaam", "dev", "s3", "otel"]
 
 [[package]]
 name = "sqlalchemy"

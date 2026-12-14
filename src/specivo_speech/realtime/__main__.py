@@ -15,7 +15,9 @@ from typing import Any
 import uvicorn
 
 from specivo_speech.core import logs, models_dir
-from specivo_speech.core.settings import RealtimeSettings, get_settings
+from specivo_speech.core.error_text import safe_error
+from specivo_speech.core.server_logs import uvicorn_log_config
+from specivo_speech.core.settings import RealtimeSettings
 
 # Connections at once; beyond, uvicorn answers 503 without reading the request.
 LIMIT_CONCURRENCY = 64
@@ -25,7 +27,7 @@ def main(proxy_overrides: Mapping[str, Any] | None = None) -> None:
     """Start the worker. ``proxy_overrides``: the command's proxy flags (None: not given)."""
     settings = RealtimeSettings()
     logs.configure("realtime", settings)  # the rest of it (metrics, tracing) with the app
-    get_settings().require_database_password()  # it reads API keys from the database
+    settings.require_database_password()  # it reads API keys from the database
     _harden(settings)
     models_dir.prepare()  # ModelsDirError: the command prints the fix and exits 2
     uvicorn.run(
@@ -34,6 +36,7 @@ def main(proxy_overrides: Mapping[str, Any] | None = None) -> None:
         port=settings.port,
         workers=1,
         access_log=False,
+        log_config=uvicorn_log_config(settings),
         limit_concurrency=LIMIT_CONCURRENCY,
         **settings.uvicorn_proxy_options(**(proxy_overrides or {})),
     )
@@ -48,7 +51,7 @@ def _harden(settings: RealtimeSettings) -> None:
     try:
         sandbox.check(settings.media_sandbox)
     except sandbox.SandboxUnavailable as exc:
-        logging.getLogger("realtime").error("%s", exc)
+        logging.getLogger("realtime").error("%s", safe_error(exc))
         sys.exit(1)
 
 

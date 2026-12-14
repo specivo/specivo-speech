@@ -35,10 +35,10 @@ from specivo_speech.core.settings_security import check_prefix
 
 @dataclass(frozen=True)
 class Grant:
-    """Rights on one table: SELECT, INSERT (every column, or these), UPDATE (every
-    column, or these), DELETE."""
+    """Rights on one table: SELECT (every column, or these), INSERT (every column, or
+    these), UPDATE (every column, or these), DELETE."""
 
-    select: bool = False
+    select: bool | tuple[str, ...] = False
     insert: bool | tuple[str, ...] = False
     update: bool | tuple[str, ...] = False
     delete: bool = False
@@ -47,7 +47,11 @@ class Grant:
         kind, _, column = privilege.partition("(")
         column = column.rstrip(")")
         if kind == "SELECT":
-            return self.select
+            # A statement's reads are checked per table (``tests/role_guard.py``); column
+            # limits are proven against the database (``tests/test_db_roles.py``).
+            if not column:
+                return bool(self.select)
+            return self.select is True or (isinstance(self.select, tuple) and column in self.select)
         if kind == "DELETE":
             return self.delete
         if kind == "LOCK":  # FOR UPDATE / FOR SHARE: UPDATE on at least one column
@@ -58,10 +62,17 @@ class Grant:
         return rights is True or (isinstance(rights, tuple) and column in rights)
 
 
-def g(letters: str, *, insert: tuple[str, ...] | None = None, update: tuple[str, ...] | None = None) -> Grant:
-    """``g("SIUD")``: the letters of the rights; ``insert=``/``update=`` limit those to columns."""
+def g(
+    letters: str,
+    *,
+    select: tuple[str, ...] | None = None,
+    insert: tuple[str, ...] | None = None,
+    update: tuple[str, ...] | None = None,
+) -> Grant:
+    """``g("SIUD")``: the letters of the rights; ``select=``/``insert=``/``update=`` limit
+    those to columns."""
     return Grant(
-        select="S" in letters,
+        select=select if select is not None else "S" in letters,
         insert=insert if insert is not None else "I" in letters,
         update=update if update is not None else "U" in letters,
         delete="D" in letters,
@@ -69,6 +80,8 @@ def g(letters: str, *, insert: tuple[str, ...] | None = None, update: tuple[str,
 
 
 EXPIRE_FUNCTION = "audit_log_expire"
+CLEAR_FUNCTION = "audit_log_clear_addresses"
+TOOL_KILLED_FUNCTION = "audit_media_tool_killed"
 # The audit log: every column but those the database sets (id, at, db_role).
 AUDIT_INSERT = (
     "tenant_id",
@@ -90,15 +103,57 @@ _LOCK_ONLY = ("updated_at",)
 _READ = g("S")
 _KEY_USE = g("S", update=("last_used_at",))
 _AUDIT = g("", insert=AUDIT_INSERT)
+# Vendor credentials (remote engines, 0.4.0) without their sealed secret: what the API reads
+# (it writes a tenant's secret, never reads one back; only the worker opens one for a job).
+_CREDENTIAL_META = ("id", "vendor", "label", "endpoint", "region", "created_at", "updated_at")
+_CREDENTIAL_PUT = ("id", "created_at", "label", "endpoint", "region", "sealed_secret", "updated_at")
+# What the worker reads of the submitting key, to check it again before audio leaves.
+_KEY_REMOTE = ("id", "tenant_id", "remote_allowed", "revoked_at", "expires_at")
+# What a worker may set of the events and usage records it writes. Not whether an event was
+# dispatched, nor when the work was done (no backdating past a quota's day).
+_EVENT_INSERT = ("id", "tenant_id", "type", "subject_id", "payload", "created_at", "endpoint_id")
+_USAGE_INSERT = ("tenant_id", "key_id", "job_id", "kind", "model_id", "audio_ms", "compute_ms", "device")
+# A call to a remote engine, which only the inference worker makes.
+_REMOTE_USAGE_INSERT = (
+    "location",
+    "vendor",
+    "bytes_out",
+    "cost_micros",
+    "currency",
+    "cost_estimated",
+    "vendor_request_id",
+    "call_failed",
+)
+# A transcript an edit re-timed: its row, and with ``delete_source`` the old one's tombstone.
+_TRANSCRIPT_INSERT = (
+    "id",
+    "created_at",
+    "tenant_id",
+    "job_id",
+    "blob_key",
+    "bytes",
+    "sha256",
+    "json_bytes",
+    "format_version",
+    "languages",
+    "duration_ms",
+    "segment_count",
+    "expires_at",
+)
+# The media worker reads what finds the content and its state: not the checksum, which could
+# confirm a guessed text.
+_TRANSCRIPT_READ = ("id", "tenant_id", "job_id", "blob_key", "json_bytes", "deleted_at")
+_TRANSCRIPT_TOMBSTONE = ("deleted_at", "deleted_by", "sha256")
 _JOB_WORK = {
     "alembic_version": _READ,
     "deletion_receipts": g("SIU"),
     "files": g("SIU"),
     "job_events": g("SI"),
     "jobs": g("SU"),
-    "outbox_events": g("I"),
+    "outbox_events": g("", insert=_EVENT_INSERT),
     "tenants": g("S", update=_LOCK_ONLY),
-    "usage_records": g("SI"),
+    "transcripts": g("S", insert=_TRANSCRIPT_INSERT, update=_TRANSCRIPT_TOMBSTONE),
+    "usage_records": g("S", insert=_USAGE_INSERT),
     "workers": g("SIUD"),
 }
 
@@ -115,29 +170,49 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "job_events": g("SI"),
         "jobs": g("SIUD"),
         "outbox_events": g("I"),
+        "recognize_calls": _READ,
         "tenants": g("S", update=_LOCK_ONLY),
         "transcripts": g("SU"),
+        "url_fetches": g("SIU"),
         "usage_records": _READ,
+        "vendor_credentials": g("ID", select=("tenant_id", *_CREDENTIAL_META), update=_CREDENTIAL_PUT),
+        "deployment_vendor_credentials": g("", select=_CREDENTIAL_META),
         "webhook_deliveries": g("SI"),
         "webhook_endpoints": g("SIUD"),
+        "webhook_send_buckets": g("SI", update=("full_at",)),
         "workers": _READ,
     },
     # A batch daemon with the inference pool (and maybe the media pool): runs jobs, writes
-    # transcripts. No keys, webhook endpoints, idempotency keys or audit log.
-    "worker": {**_JOB_WORK, "transcripts": g("SI")},
-    # A daemon with the media pool only (it runs ffmpeg on clients' files): jobs and files.
-    # No keys, transcripts, webhook endpoints or audit log.
-    "media": dict(_JOB_WORK),
+    # transcripts. No keys, webhook endpoints or idempotency keys. For remote engines (0.4.0)
+    # it reads vendor credentials and the remote permission of the job's key (those columns
+    # only), and writes the audit row of each dispatch (insert only).
+    "worker": {
+        **_JOB_WORK,
+        "api_keys": g("", select=_KEY_REMOTE),
+        "vendor_credentials": _READ,
+        "deployment_vendor_credentials": _READ,
+        "audit_log": _AUDIT,
+        "usage_records": g("S", insert=(*_USAGE_INSERT, *_REMOTE_USAGE_INSERT)),
+    },
+    # A daemon with the media pool only (it runs ffmpeg on clients' files): jobs, files, and since
+    # 0.4.0 transcripts, which an edit carries onto its output. No keys, webhook endpoints or
+    # costs of remote calls, and of the audit log only the function that records a killed tool.
+    "media": {
+        **_JOB_WORK,
+        "transcripts": g("", select=_TRANSCRIPT_READ, insert=_TRANSCRIPT_INSERT, update=_TRANSCRIPT_TOMBSTONE),
+    },
     # The realtime worker: checks keys, records usage, and audits throttled key lookups.
     "realtime": {
         "alembic_version": _READ,
         "api_keys": _KEY_USE,
         "audit_log": _AUDIT,
+        "recognize_calls": g("SID"),
         "tenants": _READ,
         "usage_records": g("SI"),
     },
-    # The housekeeper: retention, purges (every tenant table but usage records), the blob
-    # sweep, webhook delivery, gauges, and the audit log's expiry (through the function).
+    # The housekeeper: retention (it alone deletes usage records, past their window), purges
+    # (every tenant table but usage records), the blob sweep, webhook delivery, gauges, and the
+    # audit log's expiry and the clearing of a purged tenant's addresses (through the functions).
     "housekeeper": {
         "alembic_version": _READ,
         "api_keys": g("SD"),
@@ -148,16 +223,26 @@ MATRIX: dict[str, dict[str, Grant]] = {
         "job_events": g("SD"),
         "jobs": g("SUD"),
         "outbox_events": g("SIUD"),
+        "recognize_calls": g("SD"),
+        # The sweeps' run leases (``store.leases``): take, renew, release; never delete.
+        "service_leases": g("SIU"),
         "tenants": g("SU"),
         "transcripts": g("SUD"),
-        "usage_records": _READ,
+        "url_fetches": g("SUD"),
+        "usage_records": g("SD"),
+        "vendor_credentials": g("SD"),
         "webhook_deliveries": g("SIUD"),
         "webhook_endpoints": g("SUD"),
+        "webhook_send_buckets": g("SD"),
         "workers": g("SIUD"),
     },
 }
-# Roles that may run ``audit_log_expire``.
-EXECUTE: dict[str, tuple[str, ...]] = {"housekeeper": (EXPIRE_FUNCTION,)}
+# The owner's functions (``SECURITY DEFINER``) each role may run.
+EXECUTE: dict[str, tuple[str, ...]] = {
+    "worker": (TOOL_KILLED_FUNCTION,),
+    "media": (TOOL_KILLED_FUNCTION,),
+    "housekeeper": (EXPIRE_FUNCTION, CLEAR_FUNCTION),
+}
 
 
 def allows(role: str, table: str, privilege: str) -> bool:
@@ -179,7 +264,11 @@ def role_names(prefix: str) -> dict[str, str]:
 
 # -- SQL --------------------------------------------------------------------------------------------
 
-_FUNCTION_SIGNATURES = {EXPIRE_FUNCTION: f"{EXPIRE_FUNCTION}(integer)"}
+_FUNCTION_SIGNATURES = {
+    EXPIRE_FUNCTION: f"{EXPIRE_FUNCTION}(integer)",
+    CLEAR_FUNCTION: f"{CLEAR_FUNCTION}(uuid)",
+    TOOL_KILLED_FUNCTION: f"{TOOL_KILLED_FUNCTION}(uuid, uuid, text)",
+}
 
 
 def _columns(columns: tuple[str, ...], quote: Callable[[str], str]) -> str:
@@ -188,9 +277,7 @@ def _columns(columns: tuple[str, ...], quote: Callable[[str], str]) -> str:
 
 def _table_grants(grant: Grant) -> list[tuple[str, tuple[str, ...] | None]]:
     out: list[tuple[str, tuple[str, ...] | None]] = []
-    if grant.select:
-        out.append(("SELECT", None))
-    for kind, rights in (("INSERT", grant.insert), ("UPDATE", grant.update)):
+    for kind, rights in (("SELECT", grant.select), ("INSERT", grant.insert), ("UPDATE", grant.update)):
         if rights is True:
             out.append((kind, None))
         elif rights:
@@ -227,8 +314,8 @@ def database_statements(database: str, names: Iterable[str], quote: Callable[[st
     sql = [
         f"REVOKE CONNECT, TEMPORARY ON DATABASE {db} FROM PUBLIC",
         "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
-        f"REVOKE EXECUTE ON FUNCTION public.{_FUNCTION_SIGNATURES[EXPIRE_FUNCTION]} FROM PUBLIC",
     ]
+    sql += [f"REVOKE EXECUTE ON FUNCTION public.{signature} FROM PUBLIC" for signature in _FUNCTION_SIGNATURES.values()]
     sql += [f"GRANT CONNECT ON DATABASE {db} TO {quote(name)}" for name in names]
     return sql
 
@@ -272,6 +359,8 @@ class GrantReport:
     passwords_set: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     database_restricted: bool = False
+    # Role name -> the SCRAM verifier just set on the server (for PgBouncer's auth_file).
+    verifiers: dict[str, str] = field(default_factory=dict)
 
 
 def existing_roles(conn: Connection, names: Iterable[str]) -> set[str]:
@@ -299,31 +388,140 @@ def scram_verifier(conn: Connection, name: str, password: str) -> str:
     return pgconn.encrypt_password(password.encode(), name.encode(), b"scram-sha-256").decode()
 
 
+def _verifier_for(conn: Connection, name: str, password: str, known: str | None) -> str:
+    if known is not None and scram_matches(known, password):
+        return known
+    return scram_verifier(conn, name, password)
+
+
+_VERIFIER = re.compile(r"SCRAM-SHA-256\$([0-9]+):([A-Za-z0-9+/=]+)\$([A-Za-z0-9+/=]+):([A-Za-z0-9+/=]+)")
+
+
+def scram_matches(verifier: str, password: str) -> bool:
+    """Whether ``verifier`` (SCRAM-SHA-256, RFC 7677) was made from ``password``. Compared
+    on the raw UTF-8 bytes: a non-ASCII password that SASLprep changes reads as no match
+    (a new verifier is then made, which is only less convenient)."""
+    import base64
+    import hashlib
+    import hmac
+
+    match = _VERIFIER.fullmatch(verifier)
+    if match is None:
+        return False
+    iterations, salt, stored_key, server_key = match.groups()
+    try:
+        salted = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(iterations))
+        stored = hashlib.sha256(hmac.digest(salted, b"Client Key", "sha256")).digest()
+        server = hmac.digest(salted, b"Server Key", "sha256")
+        return hmac.compare_digest(stored, base64.b64decode(stored_key)) and hmac.compare_digest(
+            server, base64.b64decode(server_key)
+        )
+    except ValueError:
+        return False
+
+
+def userlist(verifiers: Mapping[str, str]) -> str:
+    """PgBouncer's ``auth_file`` lines (``"role" "verifier"``), sorted by role."""
+    for name, verifier in verifiers.items():
+        if '"' in name or _VERIFIER.fullmatch(verifier) is None:
+            raise ValueError(f"not a role and SCRAM verifier: {name}")
+    return "".join(f'"{name}" "{verifiers[name]}"\n' for name in sorted(verifiers))
+
+
+def merge_userlist(existing: str, verifiers: Mapping[str, str], ours: Iterable[str]) -> str:
+    """``existing`` auth_file content with this deployment's roles (``ours``) replaced by
+    ``verifiers``: every other line (another service's users, comments) is kept as it is."""
+    owned = set(ours) | set(verifiers)
+    kept = []
+    for line in existing.splitlines():
+        match = _USERLIST_LINE.fullmatch(line)
+        if match is None or match.group(1) not in owned:
+            kept.append(line + "\n")
+    return "".join(kept) + userlist(verifiers)
+
+
+_USERLIST_LINE = re.compile(r'\s*"([^"]+)"\s+"([^"]*)".*')
+
+
+def parse_userlist(content: str) -> dict[str, str]:
+    """The ``"role" "secret"`` lines of an auth_file (others are skipped)."""
+    found: dict[str, str] = {}
+    for line in content.splitlines():
+        match = re.fullmatch(r'\s*"([^"]+)"\s+"([^"]*)"\s*', line)
+        if match is not None:
+            found[match.group(1)] = match.group(2)
+    return found
+
+
+# The role PgBouncer's ``auth_query`` runs as (``roles sql --pgbouncer-auth-query``).
+PGBOUNCER_ROLE = "pgbouncer"
+PGBOUNCER_SCHEMA = "pgbouncer"
+PGBOUNCER_FUNCTION = "user_lookup"
+
+
+def pgbouncer_auth_query_statements(prefix: str, quote: Callable[[str], str]) -> list[str]:
+    """SQL for a superuser: a ``SECURITY DEFINER`` lookup function that returns the SCRAM
+    verifier of the service's own login roles only (the exact names of ``role_names``, never
+    the lookup role or a superuser), callable by the lookup role alone. A new schema of its
+    own: ``CREATE SCHEMA`` fails rather than take over one that exists."""
+    who = quote(role_name(prefix, PGBOUNCER_ROLE))
+    schema = quote(PGBOUNCER_SCHEMA)
+    function = f"{schema}.{quote(PGBOUNCER_FUNCTION)}(text)"
+    # check_prefix: role names are [a-z0-9_] only, safe in a literal.
+    names = ", ".join(f"'{name}'" for name in role_names(prefix).values())
+    return [
+        f"CREATE ROLE {who} WITH {ROLE_ATTRIBUTES}",
+        f"CREATE SCHEMA {schema}",
+        f"REVOKE ALL ON SCHEMA {schema} FROM PUBLIC",
+        f"CREATE FUNCTION {schema}.{quote(PGBOUNCER_FUNCTION)}"
+        "(p_user text, OUT usename name, OUT passwd text) "
+        "RETURNS record LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ "
+        "SELECT rolname, rolpassword FROM pg_catalog.pg_authid WHERE rolname = p_user AND rolcanlogin "
+        f"AND (rolvaliduntil IS NULL OR rolvaliduntil > now()) AND rolname = ANY (ARRAY[{names}]::name[]) "
+        "AND NOT rolsuper $$",
+        f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC",
+        f"GRANT USAGE ON SCHEMA {schema} TO {who}",
+        f"GRANT EXECUTE ON FUNCTION {function} TO {who}",
+    ]
+
+
+def _set_password(conn: Connection, name: str, verifier: str, present: set[str], report: GrantReport) -> None:
+    """Give an existing role its new verifier, or create the role with it."""
+    quote = conn.dialect.identifier_preparer.quote
+    if name in present:
+        conn.exec_driver_sql(password_statement(name, verifier, quote))
+        report.passwords_set.append(name)
+    else:
+        conn.exec_driver_sql(create_statement(name, verifier, quote))
+        present.add(name)
+        report.created.append(name)
+    report.verifiers[name] = verifier
+
+
 def apply(
     conn: Connection,
     prefix: str,
     *,
     passwords: Mapping[str, str] | None = None,
     create: bool = False,
+    reuse: Mapping[str, str] | None = None,
 ) -> GrantReport:
     """Grant the matrix to every role that exists (in the caller's transaction, as the
     schema owner). ``passwords`` (role -> password): ``create`` makes the missing roles
-    that have one; a role that exists gets its new password (rotation). The database's
-    PUBLIC rights are narrowed when the connected role owns the database."""
+    that have one; a role that exists gets its new password (rotation). ``reuse`` (role
+    name -> verifier, e.g. from PgBouncer's auth_file): a verifier of the same password is
+    set again instead of a new one, so a running PgBouncer that holds it keeps working. The
+    database's PUBLIC rights are narrowed when the connected role owns the database."""
     passwords = passwords or {}
+    reuse = reuse or {}
     quote = conn.dialect.identifier_preparer.quote
     names = role_names(prefix)
     report = GrantReport()
     present = existing_roles(conn, names.values())
     for role, name in names.items():
         password = passwords.get(role)
-        if name not in present and create and password:
-            conn.exec_driver_sql(create_statement(name, scram_verifier(conn, name, password), quote))
-            present.add(name)
-            report.created.append(name)
-        elif name in present and password:
-            conn.exec_driver_sql(password_statement(name, scram_verifier(conn, name, password), quote))
-            report.passwords_set.append(name)
+        if password and (name in present or create):
+            _set_password(conn, name, _verifier_for(conn, name, password, reuse.get(name)), present, report)
         if name not in present:
             report.missing.append(name)
             continue
@@ -445,18 +643,33 @@ def _wanted(grant: Grant, privilege: str, cols: list[str]) -> set[str]:
     return set()
 
 
+def _table_held(conn: Connection, name: str, table: str, privilege: str) -> bool:
+    return bool(
+        conn.execute(
+            text("SELECT has_table_privilege(:who, :t, :p)"), {"who": name, "t": table, "p": privilege}
+        ).scalar_one()
+    )
+
+
+def _columns_held(conn: Connection, name: str, table: str, cols: list[str], privilege: str) -> set[str]:
+    found = conn.execute(
+        text("SELECT c FROM unnest(CAST(:cols AS text[])) c WHERE has_column_privilege(:who, :t, c, :p)"),
+        {"cols": cols, "who": name, "t": table, "p": privilege},
+    )
+    return {r[0] for r in found}
+
+
 def _held(conn: Connection, name: str, table: str, cols: list[str]) -> dict[str, set[str]]:
+    """``""`` for a right on the whole table, else the columns it is held on (SELECT,
+    INSERT, UPDATE may be granted per column)."""
     held: dict[str, set[str]] = {}
     for privilege in _PRIVILEGES:
         if privilege in ("INSERT", "UPDATE"):
-            found = conn.execute(
-                text("SELECT c FROM unnest(CAST(:cols AS text[])) c WHERE has_column_privilege(:who, :t, c, :p)"),
-                {"cols": cols, "who": name, "t": table, "p": privilege},
-            )
-            held[privilege] = {r[0] for r in found}
+            held[privilege] = _columns_held(conn, name, table, cols, privilege)
+        elif _table_held(conn, name, table, privilege):
+            held[privilege] = {""}
+        elif privilege == "SELECT":
+            held[privilege] = _columns_held(conn, name, table, cols, privilege)
         else:
-            can = conn.execute(
-                text("SELECT has_table_privilege(:who, :t, :p)"), {"who": name, "t": table, "p": privilege}
-            ).scalar_one()
-            held[privilege] = {""} if can else set()
+            held[privilege] = set()
     return held

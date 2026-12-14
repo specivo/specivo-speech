@@ -8,22 +8,25 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import io
 import subprocess
 import tempfile
+import threading
 import time
 import wave
+from collections.abc import AsyncGenerator, Callable
 
 import numpy as np
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from specivo_speech.core import keys
-from specivo_speech.core.settings import ConfigurationError, RealtimeSettings, get_settings
+from specivo_speech.core.settings import ConfigurationError, RealtimeSettings
 from specivo_speech.realtime.main import create_app
 from specivo_speech.realtime.service import Recognition, RecognizeService, Word, model_entry
 from specivo_speech.store.engine import begin as begin_db
-from tests.conftest import Tenant, get_test_settings
+from tests.conftest import Tenant
 
 URL = "/v1/recognize"
 
@@ -49,8 +52,7 @@ def _encode(wav: bytes, fmt: str) -> bytes:
 class FakeRecognizer:
     model_id = "gigaam-v4-ctc"
 
-    def __init__(self, delay: float = 0.0) -> None:
-        self.delay = delay
+    def __init__(self) -> None:
         self.calls = 0
 
     def load(self) -> None:
@@ -58,14 +60,31 @@ class FakeRecognizer:
 
     def recognize(self, pcm, word_timestamps, language=None):
         self.calls += 1
-        if self.delay:
-            time.sleep(self.delay)
         return Recognition(
             text="Find notes.",
             text_raw="find notes",
             words=[Word("Find", 0.32, 0.64), Word("notes.", 0.7, 1.2)],
             words_raw=[Word("find", 0.32, 0.64), Word("notes", 0.7, 1.1)],
         )
+
+
+class HeldRecognizer(FakeRecognizer):
+    """Recognises only once the test lets it go: no timing races."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started, self.release = threading.Event(), threading.Event()
+
+    def recognize(self, pcm, word_timestamps, language=None):
+        self.started.set()
+        assert self.release.wait(30), "never released"
+        return super().recognize(pcm, word_timestamps, language)
+
+
+async def _until(condition: Callable[[], bool], secs: float = 10.0) -> None:
+    async with asyncio.timeout(secs):
+        while not condition():
+            await asyncio.sleep(0.01)
 
 
 @pytest.fixture
@@ -100,7 +119,6 @@ def _make(db_session, recognizer=None, ready=True, **cfg):
     if ready:
         service.mark_ready()
     app = create_app(service=service, settings=settings)
-    app.dependency_overrides[get_settings] = get_test_settings
     return app, service
 
 
@@ -330,35 +348,41 @@ async def test_not_ready_until_warm_up(db_session, recognize_key):
 
 
 async def test_busy_when_waiting_room_is_full(db_session, recognize_key):
-    app, _ = _make(db_session, FakeRecognizer(delay=0.4), max_waiting=1)
+    rec = HeldRecognizer()
+    app, service = _make(db_session, rec, max_waiting=1, wait_secs=30.0, deadline_secs=30.0)
     async with _client(app) as c:
-        resps = await asyncio.gather(*[c.post(URL, content=_wav(), headers=_h(recognize_key)) for _ in range(4)])
-    codes = sorted(r.status_code for r in resps)
-    assert codes.count(200) == 2  # one running, one waiting
-    busy = [r for r in resps if r.status_code == 503]
-    assert len(busy) == 2
-    for r in busy:
-        _assert_error(r, 503, "busy")
-        assert r.headers["Retry-After"] == "1"
+        running = asyncio.create_task(c.post(URL, content=_wav(), headers=_h(recognize_key)))
+        await _until(lambda: service.gate.busy)
+        waiting = asyncio.create_task(c.post(URL, content=_wav(), headers=_h(recognize_key)))
+        await _until(lambda: service.gate.waiting == 1)
+        for _ in range(2):
+            r = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+            _assert_error(r, 503, "busy")
+            assert r.headers["Retry-After"] == "1"
+        rec.release.set()
+        assert [(await r).status_code for r in (running, waiting)] == [200, 200]
 
 
 async def test_busy_when_wait_is_too_long(db_session, recognize_key):
-    app, _ = _make(db_session, FakeRecognizer(delay=0.5), max_waiting=2, wait_secs=0.1)
+    rec = HeldRecognizer()
+    app, _ = _make(db_session, rec, max_waiting=2, wait_secs=0.1, deadline_secs=30.0)
     async with _client(app) as c:
-        first, second = await asyncio.gather(
-            c.post(URL, content=_wav(), headers=_h(recognize_key)),
-            c.post(URL, content=_wav(), headers=_h(recognize_key)),
-        )
-    assert sorted([first.status_code, second.status_code]) == [200, 503]
+        first = asyncio.create_task(c.post(URL, content=_wav(), headers=_h(recognize_key)))
+        await asyncio.to_thread(rec.started.wait, 10)
+        _assert_error(await c.post(URL, content=_wav(), headers=_h(recognize_key)), 503, "busy")
+        rec.release.set()
+        assert (await first).status_code == 200
 
 
-async def test_deadline_exceeded_then_model_is_free_again(db_session, recognize_key):
-    rec = FakeRecognizer(delay=0.6)
+async def test_deadline_exceeded_then_model_is_free_again(db_session, recognize_key, decoded_before):
+    rec = HeldRecognizer()
     app, service = _make(db_session, rec, deadline_secs=0.3)
     async with _client(app) as c:
         _assert_error(await c.post(URL, content=_wav(), headers=_h(recognize_key)), 504, "deadline_exceeded")
-        await asyncio.sleep(0.5)  # the abandoned recognition finishes in its thread
-        rec.delay = 0
+        assert service.gate.busy  # the abandoned recognition still runs in its thread
+        rec.release.set()
+        await _until(lambda: not service.gate.busy)
+        app.state.settings = app.state.settings.model_copy(update={"deadline_secs": 30.0})
         assert (await c.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200
     assert service.gate.waiting == 0
 
@@ -478,43 +502,42 @@ def test_warm_up_signal_is_deterministic():
 # --- keep-warm -------------------------------------------------------------------
 
 
-async def _run_keep_warm(service, interval: float, seconds: float, during=None) -> None:
+@contextlib.asynccontextmanager
+async def _keep_warm(service: RecognizeService, interval: float) -> AsyncGenerator[None]:
     task = asyncio.create_task(service.keep_warm(interval))
     try:
-        if during is not None:
-            await during()
-        else:
-            await asyncio.sleep(seconds)
+        yield
     finally:
         task.cancel()
-        try:
+        with contextlib.suppress(asyncio.CancelledError):
             await task
-        except asyncio.CancelledError:
-            pass
 
 
-async def test_keep_warm_runs_after_idle_interval():
+async def test_keep_warm_runs_after_idle_interval(fake_clock, no_decode):
     rec = FakeRecognizer()
     service = RecognizeService(rec)
     service.mark_ready()
-    await _run_keep_warm(service, 0.1, 0.45)
-    assert 2 <= rec.calls <= 5  # about one per idle interval
-    assert service.idle_secs < 0.2
+    async with _keep_warm(service, 60):
+        await fake_clock.advance(59)
+        assert rec.calls == 0
+        await fake_clock.advance(1)
+        assert rec.calls == 1 and service.idle_secs == 0
+        await fake_clock.advance(3 * 60)
+        assert rec.calls == 4  # one per idle interval
 
 
-async def test_keep_warm_skipped_while_requests_keep_arriving():
+async def test_keep_warm_skipped_while_requests_keep_arriving(fake_clock, no_decode):
     rec = FakeRecognizer()
     service = RecognizeService(rec)
     service.mark_ready()
     loop = asyncio.get_running_loop()
-
-    async def steady_requests():
+    async with _keep_warm(service, 60):
         for _ in range(10):
-            await service.recognize(np.zeros(16000, np.float32), False, loop.time() + 5)
-            await asyncio.sleep(0.05)
-
-    await _run_keep_warm(service, 0.3, 0, during=steady_requests)
-    assert rec.calls == 10  # only the requests, no keep-warm
+            await service.recognize(np.zeros(16000, np.float32), False, loop.time() + 30)
+            await fake_clock.advance(50)
+        assert rec.calls == 10  # only the requests, no keep-warm
+        await fake_clock.advance(10)
+        assert rec.calls == 11  # idle for an interval since the last one
 
 
 async def test_keep_warm_skips_when_gate_is_held():
@@ -539,19 +562,20 @@ async def test_keep_warm_not_before_ready():
 
 
 async def test_request_during_keep_warm_still_succeeds(db_session, recognize_key):
-    rec = FakeRecognizer(delay=0.3)
-    app, service = _make(db_session, rec)
+    rec = HeldRecognizer()
+    app, service = _make(db_session, rec, wait_secs=30.0, deadline_secs=30.0)
     async with _client(app) as c:
         warm = asyncio.create_task(service.keep_warm_once())
-        for _ in range(100):  # wait until keep-warm holds the model
-            if service.gate.busy:
-                break
-            await asyncio.sleep(0.01)
-        assert service.gate.busy
-        resp = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+        await asyncio.to_thread(rec.started.wait, 10)  # keep-warm holds the model
+        request = asyncio.create_task(c.post(URL, content=_wav(), headers=_h(recognize_key)))
+        await _until(lambda: service.gate.waiting == 1)
+        await asyncio.sleep(0.1)  # the request waits for at least this long
+        rec.release.set()
         assert await warm is True
+        resp = await request
     assert resp.status_code == 200
-    assert resp.json()["timings_ms"]["wait"] > 0
+    assert resp.json()["timings_ms"]["wait"] >= 99
+    assert rec.calls == 2
 
 
 async def test_keep_warm_disabled_with_zero(db_session):
@@ -578,11 +602,13 @@ async def test_keep_warm_disabled_with_zero(db_session):
     assert started == [30]
 
 
-async def test_keep_warm_failure_does_not_stop_the_task(caplog):
+async def test_keep_warm_failure_does_not_stop_the_task(fake_clock, no_decode, caplog):
     class Flaky(FakeRecognizer):
+        failed = False
+
         def recognize(self, pcm, word_timestamps, language=None):
-            self.calls += 1
-            if self.calls == 1:
+            if not self.failed:
+                self.failed = True
                 raise RuntimeError("boom")
             return super().recognize(pcm, word_timestamps)
 
@@ -590,9 +616,12 @@ async def test_keep_warm_failure_does_not_stop_the_task(caplog):
     service = RecognizeService(rec)
     service.mark_ready()
     with caplog.at_level("WARNING", logger="realtime.service"):
-        await _run_keep_warm(service, 0.05, 0.4)
-    assert rec.calls >= 2
-    assert "keep-warm recognition failed: RuntimeError" in caplog.text
+        async with _keep_warm(service, 60):
+            await fake_clock.advance(60)
+            assert rec.failed and rec.calls == 0
+            assert "keep-warm recognition failed: RuntimeError" in caplog.text
+            await fake_clock.advance(61)
+            assert rec.calls == 1
 
 
 async def test_probes_without_key_say_only_ok_and_ready(db_session):
@@ -644,13 +673,18 @@ async def test_failed_requests_are_logged_without_text(db_session, recognize_key
     assert "notes" not in caplog.text.lower()
 
 
-async def test_deadline_exceeded_logs_timings_and_the_abandoned_inference(db_session, recognize_key, caplog):
-    rec = FakeRecognizer(delay=0.5)
+async def test_deadline_exceeded_logs_timings_and_the_abandoned_inference(
+    db_session, recognize_key, decoded_before, caplog
+):
+    rec = HeldRecognizer()
     app, service = _make(db_session, rec, deadline_secs=0.2)
     with caplog.at_level("WARNING"):
         async with _client(app) as c:
             resp = await c.post(URL, content=_wav(), headers=_h(recognize_key, **{"X-Request-Id": "rq-1"}))
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(0.1)  # the model goes on for at least this long after the answer
+            rec.release.set()
+            await _until(lambda: not service.gate.busy)
+            await _until(lambda: "abandoned recognition" in caplog.text)
     assert resp.status_code == 504
     [line] = _failure_lines(caplog)
     assert line.startswith(
@@ -661,15 +695,21 @@ async def test_deadline_exceeded_logs_timings_and_the_abandoned_inference(db_ses
     finished = [r.getMessage() for r in caplog.records if "abandoned recognition" in r.getMessage()]
     assert len(finished) == 1 and finished[0].startswith("request rq-1:")
     ms = int(finished[0].split("after ")[1].split(" ms")[0])
-    assert ms >= 450
+    answered_after = int(line.split("inference=")[1].split()[0])
+    assert ms >= answered_after + 99  # what it took in all, not up to the answer (both cut to whole ms)
     assert "Find" not in caplog.text
 
 
 async def test_busy_is_logged_with_wait(db_session, recognize_key, caplog):
-    app, _ = _make(db_session, FakeRecognizer(delay=0.5), max_waiting=2, wait_secs=0.1)
+    rec = HeldRecognizer()
+    app, _ = _make(db_session, rec, max_waiting=2, wait_secs=0.1, deadline_secs=30.0)
     with caplog.at_level("WARNING"):
         async with _client(app) as c:
-            await asyncio.gather(*[c.post(URL, content=_wav(), headers=_h(recognize_key)) for _ in range(2)])
+            first = asyncio.create_task(c.post(URL, content=_wav(), headers=_h(recognize_key)))
+            await asyncio.to_thread(rec.started.wait, 10)
+            await c.post(URL, content=_wav(), headers=_h(recognize_key))
+            rec.release.set()
+            assert (await first).status_code == 200
     [line] = _failure_lines(caplog)
     assert "status=503 code=busy" in line and "wait=" in line
 
@@ -715,7 +755,7 @@ async def test_keep_warm_skips_decode_when_slots_are_busy(monkeypatch):
     assert calls == [] and rec.calls == 1
 
 
-async def test_keep_warm_decode_failure_is_logged_and_recognition_still_runs(monkeypatch, caplog):
+async def test_keep_warm_decode_failure_is_logged_and_recognition_still_runs(fake_clock, monkeypatch, caplog):
     from specivo_speech.realtime import audio
 
     def broken(*a, **k):
@@ -726,9 +766,10 @@ async def test_keep_warm_decode_failure_is_logged_and_recognition_still_runs(mon
     service = _ready_service(rec)
     with caplog.at_level("WARNING", logger="realtime.service"):
         assert await service.keep_warm_once(asyncio.Semaphore(2)) is True
-        await _run_keep_warm(service, 0.05, 0.3)  # the loop keeps going
-    assert rec.calls >= 3
-    assert "keep-warm decode failed: BadAudio" in caplog.text
+        async with _keep_warm(service, 60):  # the loop keeps going
+            await fake_clock.advance(2 * 60)
+    assert rec.calls == 3
+    assert caplog.text.count("keep-warm decode failed: BadAudio") == 3
 
 
 async def test_keep_warm_round_writes_no_file(monkeypatch):
@@ -758,3 +799,40 @@ async def test_keep_warm_round_writes_no_file(monkeypatch):
         monkeypatch.setattr(tempfile, name, forbidden)
     assert await service.keep_warm_once(asyncio.Semaphore(2)) is True
     assert opened == []
+
+
+# --- settings --------------------------------------------------------------------
+
+
+async def test_the_worker_never_reads_the_apis_settings(db_session, recognize_key, monkeypatch) -> None:
+    """A value only the API or the housekeeper uses does not stop this process."""
+    from specivo_speech.core import settings as core_settings
+
+    for name, value in {"ROUTING_RULES": "[unclosed", "RETENTION_JOB_DAYS": "-1", "WEBHOOK_TIMEOUT_SECS": "0"}.items():
+        monkeypatch.setenv(name, value)
+    core_settings.get_settings.cache_clear()
+    with pytest.raises(ConfigurationError):
+        core_settings.get_settings()
+    app, _ = _make(db_session)
+    async with _client(app) as c:
+        resp = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+    assert resp.status_code == 200, resp.text
+
+
+async def test_the_failed_key_throttle_is_the_workers_own(db_session) -> None:
+    app, _ = _make(db_session, auth_failures_per_minute=6, auth_failure_burst=1)
+    bad = _h("ssk_not_a_key_at_all_000000000000000000")
+    async with _client(app) as c:
+        assert [(await c.post(URL, content=_wav(), headers=bad)).status_code for _ in range(2)] == [401, 429]
+
+
+def test_the_command_refuses_to_start_without_a_real_password(monkeypatch) -> None:
+    from specivo_speech.realtime import __main__ as command
+
+    monkeypatch.setattr(command.logs, "configure", lambda *a: None)
+    monkeypatch.setattr(command.uvicorn, "run", lambda *a, **kw: pytest.fail("started"))
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db.example.test/speech")
+    monkeypatch.setenv("DATABASE_PASSWORD", "devpassword")
+    with pytest.raises(ConfigurationError, match="DATABASE_PASSWORD"):
+        command.main()

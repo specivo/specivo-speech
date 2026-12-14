@@ -136,7 +136,7 @@ def test_transcription_retention_keeps_its_0_1_0_component_name(doc):
 
 # The enum policy (see the document's description): closed enums in responses are only
 # these; everything else a response names is an open string with ``x-known-values``.
-CLOSED_IN_RESPONSES = {"JobStatus", "FileStatus", "WordTimings", "DiarizationMode", "SourceRetention"}
+CLOSED_IN_RESPONSES = {"JobStatus", "FileStatus", "WordTimings", "DiarizationMode", "SourceRetention", "FetchStatus"}
 OPEN_FIELDS = {
     ("JobResource", "type"),
     ("JobResource", "stage"),

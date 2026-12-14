@@ -14,6 +14,7 @@ and when.
 | A transcript | 30 days | 365 days | When it was stored | `RETENTION_TRANSCRIPT_DAYS`, `RETENTION_TRANSCRIPT_MAX_DAYS` |
 | A job's record (status, request, result, events; no content) | 90 days | 365 days | When the job ended | `RETENTION_JOB_DAYS`, `RETENTION_JOB_MAX_DAYS` |
 | A deletion receipt | 365 days | | When it was written | `RETENTION_RECEIPT_DAYS` |
+| A usage record (counts and durations, no content) | 13 months | | Whole UTC months before the current one ([below](#usage-records)) | `RETENTION_USAGE_MONTHS` |
 
 - A file's **recognition audio** (the copy the media worker prepares) has no period of its own:
   it goes with the file it was made from.
@@ -44,7 +45,8 @@ get the new cap.
 Clients can choose a period per request, also up to the cap:
 
 - `ttl_seconds` on `POST /v1/files`: the upload is deleted that many seconds after the upload,
-  whether jobs used it or not (60 seconds at least).
+  whether jobs used it or not (60 seconds at least). For a [fetch by URL](fetch-by-url.md) the count
+  starts with the request.
 - `retention.transcript_days` on `POST /v1/transcriptions`.
 
 A value above the cap is refused with `422 invalid_params`, code `out_of_range`. See
@@ -55,7 +57,8 @@ A value above the cap is refused with `422 invalid_params`, code `out_of_range`.
 `specivo-speech housekeeper` is the process that deletes by time. Every compose example runs one
 (`housekeeper`, or `speech-housekeeper` in `cpu-server`). It loads no model, runs no job, and
 needs the database, the blob store (the `blobs` volume with `BLOB_STORE=local`) and a way out to
-webhook receivers. It also delivers webhooks ([Outbound requests](../security/egress.md)).
+webhook receivers. It also delivers webhooks and, since 0.4.0, fetches files by URL
+([Outbound requests](../security/egress.md)).
 
 Every `HOUSEKEEPER_SWEEP_SECS` (300 by default) its retention sweep does these steps in order.
 Each step works through everything due, `HOUSEKEEPER_SWEEP_BATCH` rows at a time. A run stops
@@ -66,7 +69,8 @@ rest of the run, and the others go on.
 1. **Tenant purges** are carried out first (see below), so a tenant being deleted never waits
    behind a backlog of expiries.
 2. **Files** whose expiry has passed are deleted with their recognition audio, and then their
-   blobs.
+   blobs. Fetches by URL pending for longer than `URL_FETCH_MAX_AGE_SECS` are then ended, with
+   their stored URL ([Fetch by URL](fetch-by-url.md); added in 0.4.0).
 3. **Transcripts** whose expiry has passed lose their content. The row stays as a tombstone, so
    reading the transcript answers `410 transcript_expired`.
 4. **Job records** whose expiry has passed and whose transcript is gone are deleted, with
@@ -75,21 +79,49 @@ rest of the run, and the others go on.
    older than the longest job retention (`RETENTION_JOB_MAX_DAYS`, at least 7 days). With no
    cap on job records, file tombstones are kept.
 6. **Receipts** older than `RETENTION_RECEIPT_DAYS` are deleted.
-7. Expired **`Idempotency-Key` records** are deleted.
+7. Expired **`Idempotency-Key` records** are deleted, and the rows a killed realtime process left of its
+   [calls in flight](quotas.md#recognize-calls-in-flight).
 8. **Webhook deliveries** and outbox events older than `WEBHOOK_DELIVERIES_KEEP_DAYS` are
    deleted.
+9. **Usage records** from before the window of `RETENTION_USAGE_MONTHS` are deleted, as the last
+   step of the run.
 
 So nothing outlives its expiry by much more than one sweep interval, unless more is due than a
 run deletes in `HOUSEKEEPER_SWEEP_MAX_SECS`; then the next runs catch up. The blob sweep (`BLOB_SWEEP_SECS`) also runs in the
 housekeeper. It removes any blob that has no row, for example one whose removal failed during a
 deletion, once it is `BLOB_ORPHAN_GRACE_SECS` old.
 
+### Usage records
+
+*Added in 0.4.0.* The audio quotas, `GET /v1/usage` and `tenants usage` sum the usage records. The
+housekeeper keeps those of the current UTC month and of the `RETENTION_USAGE_MONTHS` (13) whole
+months before it, and deletes older ones: on any day of December 2026 the records from
+1 November 2025 on are kept. So a record is kept for at least that many months, each month goes as
+a whole, at the first sweep after a UTC month begins, and the month the quotas count is always
+complete. `0` keeps usage records for ever; an empty value means the default (13), not "for ever". A
+negative value, or one that is not a whole number, stops the API and the housekeeper at start.
+
+- **A deletion cannot be undone.** Raising the window, or setting `0`, brings nothing back: it only
+  keeps what is still there. Set it before the housekeeper first runs with a shorter one, and
+  export the sums you need for longer.
+- **Give every process the same value**: the API, the housekeeper and the commands. The housekeeper
+  deletes by its own value; the API and `tenants usage` only report theirs.
+- The window is counted from the earlier of the database's clock and the housekeeper's, so one
+  clock set far ahead deletes nothing too early.
+- A page is `HOUSEKEEPER_SWEEP_BATCH` rows, but at least 500.
+
+The window is one for the deployment: it applies to every tenant, suspended and purged ones too.
+The deletions leave no receipt. `speech_retention_deleted_total{kind="usage_records"}` and the
+`retention.run` row of the audit log count them. Sums of a period before the window may be
+incomplete: the API answers `records_from`, the start of the window, and the command prints a note.
+
 ### Running it
 
-- **One is enough.** A second one is safe. Each sweep holds a PostgreSQL advisory lock for its
-  run, so only one housekeeper sweeps per interval. Behind a transaction pooler, which breaks
-  session locks, both may sweep at once. Then each row is still deleted once, because every
-  deletion checks the row again under a lock.
+- **One is enough.** A second one is safe. Each sweep takes a run lease (a row of
+  `service_leases`) for its run, so only one housekeeper sweeps per interval, directly and behind
+  a pooler alike. A lease lasts the run's time limit plus 60 s; a housekeeper that dies keeps it
+  until then ([Run leases](database.md#run-leases)). Should two runs still overlap, each row is
+  deleted once, because every deletion checks the row again under a lock.
 - **Without a housekeeper** jobs still run. Lease recovery stays in the daemons. But nothing
   expires, purges wait, and no webhook is delivered.
 - **Health:** like the daemons, it registers a row in `workers` (`kind: housekeeper`) and keeps
@@ -130,13 +162,15 @@ longer claimed. Then the housekeeper, at the start of its next sweep:
    cleared), so the name can be used again;
 6. deletes blobs once more, to catch anything stored while the rows were being deleted.
 
-Steps 3 to 5 happen in one transaction. The tenant's `usage_records` are kept: they hold counts
-and durations, no content, and you may need them for billing. The purge receipt is kept until
+Steps 3 to 5 happen in one transaction, which also clears the client addresses in the tenant's
+[audit rows](../security/audit-log.md) (since 0.4.0); the rows themselves stay. The tenant's `usage_records` are kept: they hold counts
+and durations, no content, and you may need them for billing. They go like everyone's, after
+`RETENTION_USAGE_MONTHS` ([Usage records](#usage-records)). The purge receipt is kept until
 `RETENTION_RECEIPT_DAYS`.
 
 A request that had passed its key check before the purge began (a long upload, say) may still
 store a row after step 3. So every sweep looks at a purged tenant again and deletes anything
-left, rows and blobs, with another `purge` receipt, until one such check has run 24 hours or
+left, with another `purge` receipt for rows and blobs, and clears addresses again, until one such check has run 24 hours or
 more after the purge. A housekeeper that was down meanwhile still makes that check.
 
 ## Receipts are the audit trail

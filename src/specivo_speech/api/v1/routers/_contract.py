@@ -23,6 +23,7 @@ from specivo_speech.api.v1.errors import (
     invalid_params,
 )
 from specivo_speech.api.v1.security import (
+    require_admin,
     require_batch,
     require_operator,
     require_read,
@@ -38,6 +39,7 @@ BATCH = "batch"
 RECOGNIZE = "recognize"
 OPERATOR = "operator"
 WEBHOOKS = "webhooks"
+ADMIN = "admin"
 
 _CHECKS = {
     READ: require_read,
@@ -45,6 +47,7 @@ _CHECKS = {
     RECOGNIZE: require_recognize,
     OPERATOR: require_operator,
     WEBHOOKS: require_webhooks,
+    ADMIN: require_admin,
 }
 
 IDEMPOTENCY_KEY_MAX = 200

@@ -38,6 +38,9 @@ from tests import helpers
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.v1 import error, field_codes, transcribe, upload
 
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
+
 PAST = datetime(2000, 1, 1, tzinfo=UTC)
 DEFAULT_LIMITS = RetentionSettings().retention_limits()
 
@@ -143,6 +146,7 @@ def _job(
                 input_file_id=file_id,
                 pool="inference",
                 retain_secs=None if job_days is None else job_days * 86400,
+                trace_parent=None,
             ),
         )
     return job.id
@@ -498,7 +502,8 @@ class TestTranscriptAndJobExpiry:
         assert helpers.claim().id == stopped
         with begin(north.context) as conn:
             jobs.cancel(conn, north.context, stopped)  # running: requested
-            assert _must(jobs_table, stopped)["expires_at"] is None
+        assert _must(jobs_table, stopped)["expires_at"] is None
+        with begin(north.context) as conn:
             assert jobs.end_cancelled(conn, north.context, stopped, worker_id=helpers.WORKER)
         assert _must(jobs_table, stopped)["expires_at"] is not None
         lost = _job(north, file_id, job_days=3)

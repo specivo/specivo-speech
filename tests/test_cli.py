@@ -36,10 +36,12 @@ def test_every_documented_command_exists() -> None:
         "daemon",
         "housekeeper",
         "realtime",
+        "local",
         "migrate",
         "tenants",
         "keys",
         "models",
+        "remote",
         "retention",
         "audit",
         "roles",
@@ -109,6 +111,7 @@ _SUBCOMMANDS = [
     "tenants",
     "keys",
     "models",
+    "remote",
     "retention",
     "audit",
     "roles",
@@ -139,7 +142,7 @@ def _run_base_install(argv: list[str], tmp_path) -> subprocess.CompletedProcess[
         "PATH": os.environ.get("PATH", ""),
         "HOME": str(tmp_path),
         "ENVIRONMENT": "production",  # no password: a process that started would exit 2
-        "POSTGRES_HOST": "db.invalid",
+        "DATABASE_URL": "postgresql://db.invalid/speech",
     }
     return subprocess.run(
         [sys.executable, "-c", _BASE_INSTALL, *argv],
@@ -166,10 +169,13 @@ def test_the_base_install_wrapper_blocks_the_extras(tmp_path) -> None:
     assert "not in the base install:" in done.stderr
 
 
+_NEEDS_A_SUBCOMMAND = ("keys", "tenants", "models", "remote", "retention", "audit", "roles")
+
+
 @pytest.mark.parametrize(
     "command",
-    [[name] for name in _SUBCOMMANDS if name not in ("keys", "tenants", "models", "retention", "audit", "roles")]
-    + [["keys", "list"], ["tenants", "list"], ["models", "list"], ["retention", "backfill"]]
+    [[name] for name in _SUBCOMMANDS if name not in _NEEDS_A_SUBCOMMAND]
+    + [["keys", "list"], ["tenants", "list"], ["models", "list"], ["retention", "backfill"], ["remote", "show", "x"]]
     + [["audit", "list"], ["roles", "sql"]],
     ids=" ".join,
 )
@@ -205,7 +211,9 @@ def _settings(**env: Any) -> Settings:
 def test_api_options_default_to_the_settings() -> None:
     args = cli.api_parser().parse_args([])
     settings = _settings(ROOT_PATH="/speech", PROXY_HEADERS="false", FORWARDED_ALLOW_IPS="192.0.2.1")
-    assert cli.api_options(args, settings) == {
+    options = cli.api_options(args, settings)
+    assert "no_query_string" in options.pop("log_config")["filters"]
+    assert options == {
         "host": "0.0.0.0",
         "port": 8000,
         "reload": False,
@@ -236,23 +244,6 @@ def test_no_proxy_headers_flag_turns_them_off(parser) -> None:
 def test_api_flags_for_listening_and_logging() -> None:
     options = cli.api_options(cli.api_parser().parse_args(["--port", "8100", "--access-log"]), _settings())
     assert (options["port"], options["access_log"]) == (8100, True)
-
-
-def test_the_access_log_drops_the_query_string() -> None:
-    import logging
-
-    record = logging.LogRecord(
-        "uvicorn.access",
-        logging.INFO,
-        "",
-        0,
-        '%s - "%s %s HTTP/%s" %d',
-        ("192.0.2.7:5000", "GET", "/v1/jobs?client_ref=marker", "1.1", 200),
-        None,
-    )
-    assert cli._NoQueryString().filter(record)
-    assert "marker" not in record.getMessage()
-    assert "/v1/jobs" in record.getMessage()
 
 
 @pytest.fixture
@@ -295,6 +286,7 @@ def test_realtime_command_passes_the_proxy_options_to_uvicorn(server_runs) -> No
     assert prepared[0] == ("models_dir.prepare",)
     assert args == ("specivo_speech.realtime.main:app",)
     assert (kwargs["host"], kwargs["port"], kwargs["workers"], kwargs["access_log"]) == ("0.0.0.0", 8000, 1, False)
+    assert "no_query_string" in kwargs["log_config"]["filters"]
     assert (kwargs["root_path"], kwargs["proxy_headers"], kwargs["forwarded_allow_ips"]) == (
         "/recognize",
         True,

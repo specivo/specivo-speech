@@ -1,26 +1,32 @@
 """Shared fixtures: the test database, two tenants, HTTP clients.
 
-The schema is built once per session by the Alembic migrations (into an emptied
-``public`` schema). Every statement the store executes passes the tenant guard
-(``store.guard``); tests that set up or inspect rows directly use ``unguarded()``.
+The schema is built once per session by the Alembic migrations, into an emptied database:
+PostgreSQL, or a SQLite file with ``SPEECH_TEST_DB=sqlite`` (``tests.databases``). Every
+statement the store executes passes the tenant guard (``store.guard``); tests that set up or
+inspect rows directly use ``unguarded()``.
 Tables are truncated before each test that uses the database.
 """
 
 from __future__ import annotations
 
 import os
+import sys
+import threading
 import uuid
 from collections.abc import AsyncGenerator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine
 from sqlalchemy.pool import NullPool
 
 from specivo_speech.core import settings as _settings_module
+from tests import databases
+from tests.fake_clock import FakeClock
 
 
 def _ignore_dotenv() -> None:
@@ -49,13 +55,18 @@ def _ignore_dotenv() -> None:
 
 _ignore_dotenv()
 
-# Set test env vars before importing app modules
+# Set test env vars before importing app modules. DATABASE_URL is the database the code
+# under test connects to: the tmpfs test database (make test-db-up), or PgBouncer in front of
+# it (make test-pgbouncer, which also sets SPEECH_TEST_POOLER and TEST_DIRECT_DATABASE_URL).
 os.environ.setdefault("ENVIRONMENT", "development")
-os.environ.setdefault("POSTGRES_HOST", "localhost")
-os.environ.setdefault("POSTGRES_PORT", "5455")
-os.environ.setdefault("POSTGRES_USER", "transcribe")
-os.environ.setdefault("POSTGRES_PASSWORD", "devpassword")
-os.environ.setdefault("POSTGRES_DB", "transcribe")
+if databases.ON_SQLITE:
+    databases.use_sqlite()
+else:
+    os.environ.setdefault("DATABASE_URL", "postgresql://localhost:5455/transcribe")
+    os.environ.setdefault("DATABASE_USER", "transcribe")
+    os.environ.setdefault("DATABASE_PASSWORD", "devpassword")
+if os.environ.get("SPEECH_TEST_POOLER"):
+    os.environ.setdefault("DATABASE_POOLER", os.environ["SPEECH_TEST_POOLER"])
 
 
 from specivo_speech.api.main import app
@@ -112,9 +123,12 @@ def environ(monkeypatch) -> Iterator[pytest.MonkeyPatch]:
     os.environ.update(saved)
 
 
-# The one source of the test database's address: POSTGRES_HOST / POSTGRES_PORT.
-TEST_PG_HOST = os.environ.get("POSTGRES_HOST", "localhost")
-TEST_PG_PORT = int(os.environ.get("POSTGRES_PORT", "5455"))
+# The one source of the test database's address: DATABASE_URL (maybe through a pooler), and
+# the database itself, direct (MIGRATION_DATABASE_URL tests; the same without a pooler).
+TEST_DATABASE_URL = os.environ["DATABASE_URL"]
+TEST_DIRECT_DATABASE_URL = os.environ.get("TEST_DIRECT_DATABASE_URL") or TEST_DATABASE_URL
+# What sits in front of the test database: "" (nothing), "transaction" or "session".
+TEST_POOLER = os.environ.get("SPEECH_TEST_POOLER", "")
 
 # The admin key of tenant "north" that ``auth_headers()`` sends (stored by ``client``).
 TEST_API_KEY = keys.KEY_PREFIX + "north-admin-key-for-the-api-tests-0001"
@@ -127,15 +141,19 @@ OPERATOR_API_KEY = keys.KEY_PREFIX + "operator-key-for-the-api-tests-000003"
 TEST_SECRET_KEY = "test-secret-key-for-sealing-webhook-secrets-0001"
 
 
-def database_settings() -> DatabaseSettings:
-    return DatabaseSettings(
-        ENVIRONMENT="development",
-        POSTGRES_HOST=TEST_PG_HOST,
-        POSTGRES_PORT=TEST_PG_PORT,
-        POSTGRES_USER="transcribe",
-        POSTGRES_PASSWORD="devpassword",
-        POSTGRES_DB="transcribe",
-    )
+def database_env(user: str = "transcribe", password: str = "devpassword", **extra: str) -> dict[str, Any]:
+    """The ``DATABASE_*`` variables of the test database for ``user``."""
+    env = {
+        "DATABASE_URL": TEST_DATABASE_URL,
+        "DATABASE_USER": user,
+        "DATABASE_PASSWORD": password,
+        "DATABASE_POOLER": TEST_POOLER or "none",
+    }
+    return {**env, **extra}
+
+
+def database_settings(user: str = "transcribe", password: str = "devpassword", **extra: str) -> DatabaseSettings:
+    return DatabaseSettings(ENVIRONMENT="development", **database_env(user, password, **extra))
 
 
 def get_test_settings(data_dir: Path | None = None) -> Settings:
@@ -143,14 +161,15 @@ def get_test_settings(data_dir: Path | None = None) -> Settings:
     # Settings are found by their variable names only (no field names).
     return Settings(
         ENVIRONMENT="production",
-        POSTGRES_HOST=TEST_PG_HOST,
-        POSTGRES_PORT=TEST_PG_PORT,
-        POSTGRES_USER="transcribe",
-        POSTGRES_PASSWORD="devpassword",
-        POSTGRES_DB="transcribe",
+        **database_env(),
         BLOB_LOCAL_DIR=str(base / "blobs"),
         SPEECH_SECRET_KEY=TEST_SECRET_KEY,
     )
+
+
+def make_direct_engine() -> Engine:
+    """A sync engine without a pool on the test database itself (no pooler in between)."""
+    return store_engine.make_sync_engine(database_settings(DATABASE_URL=TEST_DIRECT_DATABASE_URL), poolclass=NullPool)
 
 
 def make_test_engine() -> Engine:
@@ -159,13 +178,32 @@ def make_test_engine() -> Engine:
 
 
 def reset_schema(eng: Engine) -> None:
-    """Empty ``public`` and migrate it to the newest revision."""
+    """Empty the database and migrate it to the newest revision."""
     from specivo_speech.store.migrate import run_migrations
 
-    with guard.unguarded(), eng.begin() as conn:
-        conn.execute(text("DROP SCHEMA public CASCADE"))
-        conn.execute(text("CREATE SCHEMA public"))
+    with guard.unguarded():
+        databases.drop_everything(eng)
     run_migrations(eng)
+
+
+def _skip_marked(items: list[pytest.Item], marker: str, reason: str) -> None:
+    for item in items:
+        if item.get_closest_marker(marker) is not None:
+            item.add_marker(pytest.mark.skip(reason=reason))
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Behind a transaction pooler LISTEN cannot work: the tests that need it are skipped
+    (``tests/test_pooler.py`` proves the polling that replaces it). On SQLite the tests of
+    PostgreSQL's own features are."""
+    if databases.ON_SQLITE:
+        _skip_marked(items, "pg_only", "a PostgreSQL feature")
+    elif TEST_POOLER == "transaction":
+        _skip_marked(items, "listen", "LISTEN does not work behind a transaction pooler")
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    databases.clean_up()
 
 
 @pytest.fixture(autouse=True)
@@ -190,11 +228,30 @@ def _stored_transcripts_are_valid(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _own_exception_hooks() -> Iterator[None]:
+    """``core.logs.configure`` (a command started in a test) sets the process's hooks."""
+    hooks = sys.excepthook, threading.excepthook
+    yield
+    sys.excepthook, threading.excepthook = hooks
+
+
+@pytest.fixture(autouse=True)
+def _own_engines() -> Iterator[None]:
+    """A command run in a test may switch the process to engines of its own (``migrate`` takes
+    one without a pool). Left in place, every later transaction of the run would open a
+    connection: thousands a minute, more than a published Docker port takes."""
+    engines = store_engine._sync, store_engine._async
+    yield
+    store_engine._sync, store_engine._async = engines
+
+
+@pytest.fixture(autouse=True)
 def _fresh_rate_limits() -> None:
     """The in-process token buckets and the failed-key throttle start empty for every test."""
-    from specivo_speech.api import rate_limit, throttle_audit
+    from specivo_speech.api import proxy_hint, rate_limit, throttle_audit
 
     rate_limit.clear()
+    proxy_hint.PROXY_HINT.clear()
     throttle_audit.THROTTLE_AUDIT.clear()
 
 
@@ -214,7 +271,8 @@ def store_engines() -> Iterator[Engine]:
     from tests import role_guard
 
     store_engine.add_engine_hook(guard.install)
-    store_engine.add_engine_hook(role_guard.install)
+    if not databases.ON_SQLITE:  # no roles there
+        store_engine.add_engine_hook(role_guard.install)
     sync = store_engine.make_sync_engine(database_settings(), pool_size=2, max_overflow=4)
     async_ = store_engine.make_async_engine(database_settings(), poolclass=NullPool)
     store_engine.configure(sync=sync, async_=async_)
@@ -228,9 +286,9 @@ _KEPT_TABLES = {"audit_settings"}
 
 
 def truncate_all(eng: Engine) -> None:
-    names = ", ".join(t.name for t in reversed(metadata.sorted_tables) if t.name not in _KEPT_TABLES)
-    with guard.unguarded(), eng.begin() as conn:
-        conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
+    names = [t.name for t in reversed(metadata.sorted_tables) if t.name not in _KEPT_TABLES]
+    with guard.unguarded():
+        databases.empty(eng, names)
 
 
 @pytest.fixture
@@ -313,6 +371,36 @@ def other_headers() -> dict[str, str]:
 
 def operator_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {OPERATOR_API_KEY}"}
+
+
+# --- the realtime worker --------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    """The keep-warm loops sleep on this clock, which only the test moves."""
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    return clock
+
+
+@pytest.fixture
+def no_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A keep-warm round is only its recognition (the decode has tests of its own)."""
+    from specivo_speech.realtime import audio
+
+    monkeypatch.setattr(audio, "decode", lambda *a, **k: None)
+
+
+@pytest.fixture
+def decoded_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requests with ``_wav()`` get its samples at once: the real decode ran before, so a slow
+    ffmpeg takes nothing from a short deadline."""
+    from specivo_speech.realtime import audio
+    from tests.test_realtime import _wav
+
+    ready = audio.decode(_wav())
+    monkeypatch.setattr(audio, "decode", lambda *a, **k: ready)
 
 
 # --- blob stores ----------------------------------------------------------------------------

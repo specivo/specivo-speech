@@ -34,11 +34,12 @@ from specivo_speech.api.v1.routers import (
     transcriptions,
     transcripts,
     usage,
+    vendor_credentials,
     webhooks,
 )
 from specivo_speech.api.v1.schemas.conversions import ConversionRequest
 from specivo_speech.api.v1.schemas.edits import EditRequest
-from specivo_speech.api.v1.schemas.files import FileUploadForm
+from specivo_speech.api.v1.schemas.files import FileFetchRequest, FileUploadForm
 from specivo_speech.api.v1.schemas.transcriptions import TranscriptionForm, TranscriptionOptions, TranscriptionRequest
 from specivo_speech.core.checked_in import write_or_check
 from specivo_speech.core.release import release_version
@@ -90,7 +91,7 @@ phrase is recognised synchronously by `POST /v1/recognize`, which the realtime w
   their current values in `x-known-values` (job types, file roles, error, warning and event
   codes, stage names, flags): treat an unknown value as unknown. Closed for all of `/v1`:
   job and file `status`, `word_timings`, a stage's `status`, diarization modes, source
-  retention.
+  retention, a file's `fetch.status`.
 """
 
 ROUTERS: tuple[APIRouter, ...] = (
@@ -105,10 +106,12 @@ ROUTERS: tuple[APIRouter, ...] = (
     webhooks.deliveries,
     deletion_receipts.router,
     usage.router,
+    vendor_credentials.router,
 )
 
 EXTRA_MODELS = (
     FileUploadForm,
+    FileFetchRequest,
     TranscriptionOptions,
     TranscriptionRequest,
     TranscriptionForm,

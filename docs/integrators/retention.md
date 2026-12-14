@@ -33,13 +33,19 @@ is deleted.
 ## Choosing a period per request
 
 - **`ttl_seconds`** (a form field of `POST /v1/files`): delete the upload this many seconds after
-  the upload, at least 60. Use it for files you must not keep longer than a fixed time.
+  the upload, at least 60. Use it for files you must not keep longer than a fixed time. For a
+  [fetch by URL](fetch-by-url.md) it is a field of the JSON body, and the count starts with the
+  request, not with the end of the download.
 
   ```sh
   curl -s -H "Authorization: Bearer $SPEECH_KEY" \
     -F file=@call.wav -F ttl_seconds=3600 \
     "$SPEECH_URL/v1/files"
   ```
+
+- **`notify_before_expiry`** (`POST /v1/files`, added in 0.4.0): `false` for no
+  [`file.expiring` webhook](webhooks.md#retention-events) about this file. It changes nothing about
+  when the file is deleted.
 
 - **`retention.transcript_days`** (`POST /v1/transcriptions`): keep this job's transcript this
   many days, from 1 up to the deployment's cap.
@@ -102,11 +108,19 @@ shows:
 - `blobs` and `blobs_removed`;
 - `deleted_at`, `completed_at`, and its own `expires_at`.
 
-You get the id of a receipt from the `Deletion-Receipt` header of your delete. Receipts of
-expiry are kept as an audit record, and are not announced by webhooks in this release.
+You get the id of a receipt from the `Deletion-Receipt` header of your delete. Since 0.3.0 the
+`job.deleted` and `file.deleted` [webhook events](webhooks.md#retention-events) carry the
+receipt's id and cause, for deletions by you and by expiry alike, and so does
+`transcript.deleted` since 0.4.0. `file.expiring` comes before retention deletes a file. Tenant
+purges are not announced.
+
+An edit's `delete_source` with `retime_transcript_id` (added in 0.4.0) deletes the input and that
+transcript on one receipt.
+`DELETE /v1/jobs/{id}` writes a receipt of its own for the job's transcript (cause `job_delete`,
+added in 0.4.0), next to the one its header names; `transcript.deleted` carries its id.
 
 ## What's next
 
 - [Errors](errors.md): `410` and the other codes.
 - [Edits](edits.md): `delete_source` and the receipt in an edit's result.
-- [Webhooks](webhooks.md): be told when a job ends, before its transcript expires.
+- [Webhooks](webhooks.md): be told when a job ends, before a file expires, and when one is deleted.

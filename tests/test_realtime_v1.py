@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,7 +18,7 @@ import pytest
 from sqlalchemy import select
 
 from specivo_speech.core import keys
-from specivo_speech.core.settings import ConfigurationError, RealtimeSettings, get_settings
+from specivo_speech.core.settings import ConfigurationError, RealtimeSettings
 from specivo_speech.engines import pool as pool_mod
 from specivo_speech.engines.gigaam_asr import _W, GigaAMRecognizer
 from specivo_speech.engines.whisper import WhisperRecognizer
@@ -29,15 +28,17 @@ from specivo_speech.store import engine as store_engine
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin as begin_db
 from specivo_speech.store.tables import usage_records
-from tests.conftest import Tenant, get_test_settings
+from tests.conftest import Tenant
 from tests.test_realtime import (
     URL,
     FakeRecognizer,
+    HeldRecognizer,
     _assert_error,
     _client,
     _h,
     _make,
     _restrict,
+    _until,
     _wav,
     create_key,
 )
@@ -105,6 +106,22 @@ async def test_key_refusals_in_the_v1_order_and_body(db, north, recognize_key):
         _assert_v1_error(await c.post(URL, content=_wav(), headers=forwarded), 403, "address_not_allowed")
 
 
+async def test_a_key_out_of_its_rate_limit_is_refused_again_without_a_lookup(db, recognize_key, monkeypatch):
+    from specivo_speech.api.v1 import security
+
+    app, _ = _make(db)
+    _restrict(recognize_key, rate_limits={"requests_per_minute": 1})
+    async with _client(app) as c:
+        assert (await c.post(URL, content=_wav(), headers=_h(recognize_key))).status_code == 200
+        first = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+        monkeypatch.setattr(security, "authenticate", None)  # a lookup would fail
+        again = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+    for resp in (first, again):
+        _assert_v1_error(resp, 429, "rate_limited", retryable=True)
+        assert 55 <= int(resp.headers["Retry-After"]) <= 60
+        assert resp.headers["RateLimit"].startswith('"key";r=0;')
+
+
 async def test_the_daily_recognize_quota(db, north, recognize_key):
     from specivo_speech.store.repos import tenants, usage
 
@@ -130,21 +147,24 @@ async def test_refusals_before_the_model_never_reach_it(db, recognize_key):
     assert rec.calls == 0
 
 
-async def test_busy_and_deadline_are_retryable_v1_errors(db, recognize_key):
-    app, _ = _make(db, FakeRecognizer(delay=0.4), max_waiting=0)
+async def test_busy_and_deadline_are_retryable_v1_errors(db, recognize_key, decoded_before):
+    rec = HeldRecognizer()
+    app, _ = _make(db, rec, max_waiting=0, deadline_secs=30.0)
     async with _client(app) as c:
-        first, second = await asyncio.gather(
-            c.post(URL, content=_wav(), headers=_h(recognize_key)),
-            c.post(URL, content=_wav(), headers=_h(recognize_key)),
-        )
-    busy = next(r for r in (first, second) if r.status_code == 503)
+        first = asyncio.create_task(c.post(URL, content=_wav(), headers=_h(recognize_key)))
+        await asyncio.to_thread(rec.started.wait, 10)
+        busy = await c.post(URL, content=_wav(), headers=_h(recognize_key))
+        rec.release.set()
+        assert (await first).status_code == 200
     _assert_v1_error(busy, 503, "busy", retryable=True)
     assert busy.headers["Retry-After"] == "1"
 
-    app, _ = _make(db, FakeRecognizer(delay=0.5), deadline_secs=0.2)
+    rec = HeldRecognizer()
+    app, service = _make(db, rec, deadline_secs=0.2)
     async with _client(app) as c:
         resp = await c.post(URL, content=_wav(), headers=_h(recognize_key))
-        await asyncio.sleep(0.4)
+        rec.release.set()
+        await _until(lambda: not service.gate.busy)
     _assert_v1_error(resp, 504, "deadline_exceeded", retryable=True)
 
 
@@ -246,15 +266,7 @@ def _pinned_app(**cfg: Any):
     )
     models = pinned_mod.build(settings)
     app = create_app(models=models, settings=settings)
-    app.dependency_overrides[get_settings] = get_test_settings
     return app, models
-
-
-async def _until(predicate, secs: float = 10.0) -> None:
-    deadline = time.monotonic() + secs
-    while not predicate():
-        assert time.monotonic() < deadline, "timed out"
-        await asyncio.sleep(0.02)
 
 
 def test_the_pinned_models_come_from_the_setting_in_order():
@@ -445,20 +457,7 @@ async def test_a_failed_usage_write_does_not_change_the_answer(db, recognize_key
     assert _usage_rows() == []
 
 
-class HeldRecognizer(FakeRecognizer):
-    """Recognises only once the test lets it go: no timing races."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.started, self.release = threading.Event(), threading.Event()
-
-    def recognize(self, pcm, word_timestamps, language=None):
-        self.started.set()
-        assert self.release.wait(10), "never released"
-        return super().recognize(pcm, word_timestamps, language)
-
-
-async def test_a_deadline_exceeded_call_writes_its_row_when_the_model_is_done(db, north, recognize_key):
+async def test_a_deadline_exceeded_call_writes_its_row_when_the_model_is_done(db, north, recognize_key, decoded_before):
     """504: the model went on after the answer, so the call has a row, written once the
     recognition ends, with the compute it really took (not the part before the answer)."""
     rec = HeldRecognizer()
@@ -571,21 +570,24 @@ async def test_keep_warm_waits_while_another_pinned_model_recognises():
     assert giga.recognizer.calls == 1 and whisper.recognizer.calls == 0
 
 
-async def test_keep_warm_rounds_of_pinned_models_are_staggered():
+async def test_keep_warm_rounds_of_pinned_models_are_staggered(fake_clock, no_decode):
     models, giga, whisper = _two_fake_models()
-    giga._last_used = whisper._last_used = time.monotonic() - 10  # both idle long ago
-    task = models.keep_warm(1.0)
+    giga._last_used = whisper._last_used = fake_clock.now - 600  # both idle long ago
+    fake_clock.loops = 2
+    task = models.keep_warm(60)
+
+    def rounds() -> tuple[int, int]:
+        return giga.recognizer.calls, whisper.recognizer.calls
+
     try:
-        await asyncio.sleep(0.35)
-        first = (giga.recognizer.calls, whisper.recognizer.calls)
-        await asyncio.sleep(0.6)
-        second = (giga.recognizer.calls, whisper.recognizer.calls)
+        await fake_clock.advance(29)
+        assert rounds() == (1, 0)  # the second model waits interval / 2
+        await fake_clock.advance(2)
+        assert rounds() == (1, 1)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert first == (1, 0)  # the second model waits interval / 2
-    assert second[1] == 1
 
 
 async def test_silence_without_a_language_on_a_detecting_model_is_und(db, recognize_key, backends):

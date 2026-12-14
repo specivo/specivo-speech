@@ -24,6 +24,9 @@ from tests.conftest import auth_headers, other_headers
 from tests.transcript_checks import assert_valid
 from tests.v1 import CONTENT, create_job, error, field_codes, transcribe, upload
 
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
+
 
 def _rows(table, **where):
     stmt = select(table)
@@ -77,6 +80,7 @@ class TestCreateFromAFile:
                 "word_timings": "preferred",
                 "diarization": {"mode": "preferred"},
                 "retention": {"source": "keep"},
+                "processing": "any",
             },
             "conversion": None,  # the member of another job type (added in 0.2.0)
             "edit": None,
@@ -756,5 +760,6 @@ class TestBlobStore:
         app.dependency_overrides[get_blob_store] = lambda: store
         await create_job(client)
         transcript_id = helpers.succeed(helpers.claim(), store)
+        opened.clear()  # the submit read the head of the recording
         assert (await client.get(f"/v1/transcripts/{transcript_id}", headers=auth_headers())).status_code == 200
         assert len(opened) == 1 and opened[0].closed

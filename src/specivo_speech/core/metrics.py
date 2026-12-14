@@ -22,10 +22,16 @@ Which process exports what:
 - Housekeeper: the deployment-wide gauges read from the database every 15 seconds
   (``speech_jobs_queued``, ``speech_jobs_running``, ``speech_queued_audio_seconds``,
   ``speech_queue_oldest_wait_seconds``, ``speech_job_expired_leases``,
-  ``speech_workers_alive``, ``speech_webhook_pending``), ``speech_webhook_deliveries_total``,
-  ``speech_retention_deleted_total``.
+  ``speech_workers_alive``, ``speech_webhook_pending``, ``speech_webhook_suspended``),
+  ``speech_webhook_deliveries_total``, ``speech_retention_deleted_total``.
 - Every process: ``speech_build_info`` and the ``process_*`` metrics of the Prometheus
   client (memory, CPU, open files; on Linux).
+
+Primed series: a labelled series exists only once its labels are used, and a counter or
+histogram made by its first event starts at 1, so ``rate()`` and ``increase()`` never see
+that event. Each process therefore creates at its start, at 0 (``prime``), the series whose
+label values it knows in advance: its routes, models, pools, stages and outcome codes. The
+label values come from the constants the emitting code uses, next to that code.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ import re
 import resource
 import sys
 import uuid
+from collections.abc import Iterable
 
 from prometheus_client import (
     CollectorRegistry,
@@ -154,7 +161,15 @@ EXPIRED_LEASES = Gauge(
 WORKERS_ALIVE = Gauge(
     "speech_workers_alive", "Workers heard from within 5 minutes.", ("pool", "kind"), registry=REGISTRY
 )
-WEBHOOK_PENDING = Gauge("speech_webhook_pending", "Webhook deliveries not yet sent.", registry=REGISTRY)
+WEBHOOK_PENDING = Gauge(
+    "speech_webhook_pending", "Webhook deliveries of active tenants not yet sent.", registry=REGISTRY
+)
+WEBHOOK_SUSPENDED = Gauge(
+    "speech_webhook_suspended",
+    "Webhook deliveries and events that wait for their suspended tenant.",
+    ("kind",),
+    registry=REGISTRY,
+)
 
 # -- stages and models ---------------------------------------------------------------
 
@@ -252,6 +267,12 @@ WEBHOOK_DELIVERIES = Counter(
     ("result",),
     registry=REGISTRY,
 )
+URL_FETCHES = Counter(
+    "speech_url_fetches_total",
+    "Fetch-by-URL attempts; result: fetched, retry (failed, tried again later), failed (for good).",
+    ("result",),
+    registry=REGISTRY,
+)
 RETENTION_DELETED = Counter(
     "speech_retention_deleted_total", "Rows the retention sweep deleted, by kind.", ("kind",), registry=REGISTRY
 )
@@ -263,6 +284,8 @@ BUILD_INFO = Gauge(
 # -- labels --------------------------------------------------------------------------
 
 OTHER = "other"
+# ``speech_audio_seconds_processed_total{location}``: processed by this deployment.
+LOCAL = "local"
 _LABEL = re.compile(r"^[A-Za-z0-9_.:@/{}+-]{1,100}$")
 _tenant_label = False
 
@@ -280,6 +303,27 @@ def label(value: object) -> str:
         return ""
     text = str(value)
     return text if _LABEL.match(text) else OTHER
+
+
+def prime(metric: Counter | Gauge | Histogram, label_sets: Iterable[Iterable[str]]) -> None:
+    """Create each series of ``metric`` at 0 without counting anything (a histogram's
+    ``_bucket``, ``_count`` and ``_sum`` alike), so the first event moves it from 0 to 1."""
+    for values in label_sets:
+        metric.labels(*(label(v) for v in values))
+
+
+def prime_audio(kind: str, model_ids: Iterable[str | None], location: str = LOCAL) -> None:
+    """``speech_audio_seconds_processed_total`` of ``kind`` and each model at 0 (``None``:
+    work without a model), at ``location`` (``local``, or ``remote`` for the calls to remote
+    engines). Not with ``METRICS_TENANT_LABEL``: the tenants are not known in advance."""
+    if not _tenant_label:
+        prime(AUDIO_PROCESSED, [(kind, model or "", location, "") for model in model_ids])
+
+
+def prime_media_seconds(types: Iterable[str]) -> None:
+    """``speech_media_seconds_total`` of each type at 0 (not with ``METRICS_TENANT_LABEL``)."""
+    if not _tenant_label:
+        prime(MEDIA_SECONDS, [(kind, "") for kind in types])
 
 
 def tenant(tenant_id: uuid.UUID | str | None) -> str:

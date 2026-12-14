@@ -16,7 +16,8 @@ from typing import Any
 
 import numpy as np
 
-from specivo_speech.engines.pool import ModelPool
+from specivo_speech.engines.pool import ModelDoesNotFit, ModelPool
+from specivo_speech.realtime.gate import Busy
 from specivo_speech.realtime.service import Recognition, Word
 from specivo_speech.registry.catalogue import ModelEntry, primary
 
@@ -66,3 +67,16 @@ class PooledRecognizer:
 
     def recognize(self, pcm: np.ndarray, word_timestamps: bool, language: str | None = None) -> Recognition:
         return self._convert(self._adapter, pcm, word_timestamps, language)
+
+
+class SharedRecognizer(PooledRecognizer):
+    """A model of the pool the batch worker of this process uses too (the local profile): held
+    loaded for each call, loaded by the first one when it is not. ``Busy`` while the running
+    job's models leave no room for it."""
+
+    def recognize(self, pcm: np.ndarray, word_timestamps: bool, language: str | None = None) -> Recognition:
+        try:
+            with self._pool.using("recognizer", self.model_id) as adapter:
+                return self._convert(adapter, pcm, word_timestamps, language)
+        except ModelDoesNotFit as exc:
+            raise Busy(str(exc)) from exc

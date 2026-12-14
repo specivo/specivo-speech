@@ -3,8 +3,10 @@ their ranges, taken from the service's transcript when the edit is submitted.
 
 A transcript's times are on the timeline its document names (``source.timeline.file_id``);
 only a transcript on the edited file's timeline is accepted, so its segment times are
-ranges of that file. The transcript must be the tenant's and still hold its content. Each
-segment ``id`` (its position) becomes the range ``start_ms`` to ``end_ms`` with the
+ranges of that file. One that an edit with ``channels: split`` re-timed names the first output and
+is accepted for the others too: they share the timeline (``store.repos.jobs.timeline_files``).
+The transcript must be the tenant's and still hold its content. Each segment ``id`` (its
+position) becomes the range ``start_ms`` to ``end_ms`` with the
 operation's action; ``pad_ms`` and the range rules then apply as to any range. The job
 stores the ranges (``request.edit.operations``) and the operations as given
 (``request.edit.segments``), never transcript text.
@@ -36,7 +38,7 @@ from specivo_speech.core import edits
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
-from specivo_speech.store.repos import files, transcripts
+from specivo_speech.store.repos import files, jobs, transcripts
 from specivo_speech.store.rows import TranscriptRow
 from specivo_speech.transcript import storage
 
@@ -63,11 +65,19 @@ def _times(blobs: TenantBlobs, key: str) -> _Times:
     return _Times(str(timeline) if timeline else None, found)
 
 
-def _rows(conn: Connection, tenant: TenantContext, refs: Sequence[edits.SegmentRef]) -> dict[str, TranscriptRow | None]:
-    found: dict[str, TranscriptRow | None] = {}
+@dataclass(frozen=True)
+class _Found:
+    row: TranscriptRow
+    files: tuple[uuid.UUID, ...]  # on its timeline, as the job that made it says
+
+
+def _rows(conn: Connection, tenant: TenantContext, refs: Sequence[edits.SegmentRef]) -> dict[str, _Found | None]:
+    found: dict[str, _Found | None] = {}
     for ref in refs:
         if ref.transcript_id not in found:
-            found[ref.transcript_id] = transcripts.get(conn, tenant, uuid.UUID(ref.transcript_id))
+            row = transcripts.get(conn, tenant, uuid.UUID(ref.transcript_id))
+            same = jobs.timeline_files(conn, tenant, row.id, row.job_id) if row is not None else ()
+            found[ref.transcript_id] = _Found(row, same) if row is not None else None
     return found
 
 
@@ -80,9 +90,10 @@ class Source:
     settings: Settings
 
 
-async def _load(source: Source, ref: edits.SegmentRef, row: TranscriptRow | None, file_id: uuid.UUID) -> _Times:
-    if row is None:
+async def _load(source: Source, ref: edits.SegmentRef, found: _Found | None, file_id: uuid.UUID) -> _Times:
+    if found is None:
         raise _refused(ref, "No such transcript.")
+    row = found.row
     if row.deleted_at is not None:
         raise _refused(ref, "The transcript was deleted.")
     settings = source.settings
@@ -93,7 +104,8 @@ async def _load(source: Source, ref: edits.SegmentRef, row: TranscriptRow | None
             times = await blob_io(_times, source.store.for_tenant(source.tenant), row.blob_key)
     except BlobNotFound:
         raise _refused(ref, "The transcript was deleted.") from None
-    if times.file_id != str(file_id):
+    same = [str(f) for f in found.files]
+    if times.file_id != str(file_id) and not (times.file_id in same and str(file_id) in same):
         raise _refused(ref, "The transcript is not on this file's timeline (`source.timeline.file_id`).")
     return times
 

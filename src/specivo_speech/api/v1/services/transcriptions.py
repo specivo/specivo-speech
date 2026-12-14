@@ -1,34 +1,41 @@
 """``POST /v1/transcriptions``: check the request as it will run, then queue the job.
 
 The job starts in the ``media`` pool, which prepares the recognition audio and hands
-it over to the ``inference`` pool; when the file already has recognition audio (an
-earlier transcription made it), it starts in the ``inference`` pool.
+it over to the inference pool of its plan; when the file already has recognition audio (an
+earlier transcription made it), it starts in that pool.
 
 Every default is filled in here (the tenant's language, the tier) and the planner
 (``pipeline.planner``) chooses the model of each stage from what the running workers
-have installed and the deployment's routing rules (``ROUTING_RULES``). The request and
-the plan are stored on the job; the worker runs the plan as it is. Whatever can be
+have installed and the deployment's routing rules (``ROUTING_RULES``), for each pool of
+``INFERENCE_POOLS``, and the best match is the job's pool (``pipeline.pool_choice``). The
+request and the plan are stored on the job; the worker runs the plan as it is. Whatever can be
 refused is refused now with 422: a language no installed model covers
 (``unsupported_language``), a pinned model that is unknown or not installed
 (``model_unavailable``), word timings or diarization ``required`` with no model for
-them (``alignment_unavailable``, ``diarization_unavailable``). While no inference worker
-runs, the answer is 503 ``not_ready``.
+them (``alignment_unavailable``, ``diarization_unavailable``). While no job can be planned
+for any pool (no inference worker runs), or only a pool whose workers are away could run the
+request, the answer is 503 ``not_ready``.
+
+A request that a limit refuses is told so before it is told that it cannot run. So the plan
+is made inside the admission, when that first needs the job's pool (``_Planning``).
 """
 
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any
 
 from fastapi import Request
 from pydantic import TypeAdapter
 from sqlalchemy import Connection
 
+from specivo_speech.api.auth import Principal
 from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, FieldCode, FieldError, invalid_params, retry_later
 from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
-from specivo_speech.api.v1.render import job_resource
 from specivo_speech.api.v1.schemas.common import RequestModel
 from specivo_speech.api.v1.schemas.files import FileName
 from specivo_speech.api.v1.schemas.transcriptions import (
@@ -38,7 +45,7 @@ from specivo_speech.api.v1.schemas.transcriptions import (
     TranscriptionOptions,
     TranscriptionRequest,
 )
-from specivo_speech.api.v1.services import admission, capabilities, forms, webhooks
+from specivo_speech.api.v1.services import admission, capabilities, forms, remote, reservations, webhooks
 from specivo_speech.api.v1.services import retention as retention_service
 from specivo_speech.api.v1.services.capabilities import Snapshot
 from specivo_speech.api.v1.services.creates import (
@@ -48,18 +55,19 @@ from specivo_speech.api.v1.services.creates import (
     create_from_upload,
     discard_upload,
     idempotent,
-    job_location,
+    job_created,
     store_upload,
     upload_body_limit,
 )
 from specivo_speech.api.v1.services.files import FileFields, new_file, readable
 from specivo_speech.blob.base import BlobStore, TenantBlobs
-from specivo_speech.core import pools, quotas
+from specivo_speech.core import pools, quotas, tracing
+from specivo_speech.core.audio_header import Header
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.retention import new_job_expiry, source_expiry
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.pipeline import planner
+from specivo_speech.pipeline import planner, pool_choice
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import files, job_events, jobs, tenants
 from specivo_speech.store.repos.idempotency import Created
@@ -76,9 +84,12 @@ ACCEPTED = (forms.JSON, forms.MULTIPART)
 
 @dataclass(frozen=True)
 class Plan:
-    request: dict[str, Any]  # the job's request: {"transcription": {...}}
+    # The job's request: {"transcription": {...}}, and the worker's part for remote engines
+    # (``core.remote_policy.grant``) when the key may use them.
+    request: dict[str, Any]
     plan: dict[str, Any]  # the planner's plan (jobs.plan)
     model_id: str
+    pool: str  # the inference pool that runs it
 
 
 def _pins(options: TranscriptionOptions) -> dict[str, str]:
@@ -123,7 +134,7 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
     language and quotas); ``snap``: what the running workers have installed."""
     _check_priority(options, own)
     retention_service.check_transcript_days(settings, options.retention.transcript_days if options.retention else None)
-    if snap.workers == 0:
+    if not snap.pools:
         raise retry_later(503, ErrorCode.NOT_READY, "No inference worker is running; retry later.")
     mode = options.diarization if isinstance(options.diarization, DiarizationMode) else options.diarization.mode
     wanted = planner.Request(
@@ -136,7 +147,12 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
         code_switching=str(options.code_switching),
     )
     try:
-        decided = planner.plan(wanted, snap.available, settings.routing_rules, known=snap.catalogue.__contains__)
+        decided = pool_choice.choose(
+            wanted, snap.pools, settings.routing_rules, snap.catalogue.__contains__, away=snap.away
+        )
+    except pool_choice.PoolAway:
+        message = "The workers that have the models this request needs are not running; retry later."
+        raise retry_later(503, ErrorCode.NOT_READY, message) from None
     except planner.PlanRefused as exc:
         raise _refused(exc) from None
     retention = options.retention.source if options.retention else SourceRetention.KEEP
@@ -149,20 +165,67 @@ def plan(options: TranscriptionOptions, settings: Settings, own: TenantRow | Non
         "models": models,
         "word_timings": str(options.word_timings),
         "diarization": {"mode": str(mode)},
+        "processing": str(options.processing),
         "retention": {"source": str(retention)},
     }
     if decided.candidates:
         settings_of_job["language_candidates"] = list(decided.candidates)
     if decided.code_switching != "off":
         settings_of_job["code_switching"] = decided.code_switching
-    return Plan(request={"transcription": settings_of_job}, plan=decided.to_json(), model_id=decided.recognizer)
+    stored = decided.to_json()
+    return Plan({"transcription": settings_of_job}, stored, model_id=decided.recognizer, pool=pools.planned(stored))
 
 
 def _plan_now(
-    conn: Connection, tenant: TenantContext, options: TranscriptionOptions, settings: Settings
-) -> tuple[TenantRow | None, Plan]:
+    conn: Connection, tenant: TenantContext, options: TranscriptionOptions, settings: Settings, remote_allowed: bool
+) -> Plan:
+    """The plan against what runs now, narrowed by the processing policy of this request
+    (``remote``: the remote models the tenant, the key or the request do not allow are gone).
+    The request keeps the key's permission and the credential of each vendor planned, read in
+    this transaction, for the worker's checks."""
     own = tenants.get_own(conn, tenant)
-    return own, plan(options, settings, own, capabilities.snapshot(conn, capabilities.catalogue_of(settings)))
+    snap = capabilities.snapshot(conn, settings)
+    asking = remote.Asking(tenant, settings, own, remote_allowed, str(options.processing))
+    snap, allowed = remote.for_request(conn, asking, snap, _pins(options))
+    made = plan(options, settings, own, snap)
+    planned = (snap.catalogue.entries.get(m) for m in planner.Plan.from_json(made.plan).recognizers())
+    return replace(made, request={**made.request, **allowed.grant(e for e in planned if e is not None)})
+
+
+def _only_pool(settings: Settings) -> tuple[str, ...]:
+    """The inference pool of a job that is not planned (yet): certain only with one pool."""
+    names = settings.inference_pool_names()
+    return names if len(names) == 1 else ()
+
+
+class _Planning:
+    """The job's plan, made once, when it is first asked for. A refusal is kept for ``result``:
+    asked for the pool only, the admission still answers with its own limits first."""
+
+    def __init__(self, make: Callable[[], Plan], settings: Settings) -> None:
+        self._make, self._settings = make, settings
+
+    @cached_property
+    def _outcome(self) -> Plan | ApiError:
+        try:
+            return self._make()
+        except ApiError as exc:
+            return exc
+
+    def inference_pool(self) -> tuple[str, ...]:
+        """The job's inference pool; with one pool known without a plan, with several unknown
+        for a request that cannot run."""
+        only = _only_pool(self._settings)
+        if only:
+            return only
+        outcome = self._outcome
+        return (outcome.pool,) if isinstance(outcome, Plan) else ()
+
+    def result(self) -> Plan:
+        outcome = self._outcome
+        if isinstance(outcome, ApiError):
+            raise outcome
+        return outcome
 
 
 @dataclass(frozen=True)
@@ -174,6 +237,8 @@ class _Submit:
     settings: Settings
     idem: IdempotentCreate
     request_hash: str
+    remote_allowed: bool = False
+    header: Header | None = None  # of a file nobody probed yet
 
     def __call__(self, conn: Connection, tenant: TenantContext, file: FileRow) -> JobRow:
         """``file``: the input's row as the caller read it (locked, or just created)."""
@@ -182,11 +247,16 @@ class _Submit:
         # made for an earlier job, or the file is recognition audio itself).
         copy = files.recognition_copy(conn, tenant, file_id) if file.role != "recognition" else file
         prepared = copy is not None
-        audio_ms = admission.estimated_audio_ms(copy or file, self.settings)
-        route = (pools.INFERENCE,) if prepared else (pools.MEDIA, pools.INFERENCE)
+        audio_ms = reservations.Input(copy or file, self.header, self.settings).audio_ms
+        planning = _Planning(
+            lambda: _plan_now(conn, tenant, self.options, self.settings, self.remote_allowed), self.settings
+        )
+        first = () if prepared else (pools.MEDIA,)
         webhooks.check_job_endpoint(conn, tenant, self.options.webhook_endpoint_id)
-        admission.admit(conn, tenant, self.settings, pools=route, audio_ms=audio_ms)
-        _own, job_plan = _plan_now(conn, tenant, self.options, self.settings)
+        admission.admit(
+            conn, tenant, self.settings, pools=lambda: (*first, *planning.inference_pool()), audio_ms=audio_ms
+        )
+        job_plan = planning.result()
         retention = self.options.retention
         expiry = new_job_expiry(
             retention_service.periods(conn, tenant, self.settings), retention.transcript_days if retention else None
@@ -201,7 +271,7 @@ class _Submit:
                 input_file_id=file_id,
                 retain_secs=expiry.retain_secs,
                 key_id=self.key_id,
-                pool=pools.INFERENCE if prepared else pools.MEDIA,
+                pool=job_plan.pool if prepared else pools.MEDIA,
                 priority=self.options.priority,
                 primary_model_id=job_plan.model_id,
                 max_attempts=self.settings.max_file_retries + 1,
@@ -209,15 +279,12 @@ class _Submit:
                 webhook_endpoint_id=self.options.webhook_endpoint_id,
                 metadata=self.options.metadata,
                 audio_ms=audio_ms,
+                trace_parent=tracing.current_traceparent(),
             ),
         )
         job_events.add(conn, tenant, job.id, "created", {"input_file_id": str(file_id)})
         self.idem.complete(conn, Created(JOB, job.id, 202, self.request_hash))
         return job
-
-
-def _answer(job: JobRow) -> Answer:
-    return Answer(202, job_resource(job), job_location(job.id))
 
 
 # -- JSON: a file uploaded before ----------------------------------------------------
@@ -230,16 +297,18 @@ def _for_file(conn: Connection, tenant: TenantContext, body: TranscriptionReques
     return submit(conn, tenant, file)
 
 
-async def _from_json(request: Request, tenant: TenantContext, key_id: uuid.UUID, idem: IdempotentCreate) -> Answer:
+async def _from_json(request: Request, principal: Principal, store: BlobStore, idem: IdempotentCreate) -> Answer:
+    tenant = principal.tenant
     body = await forms.json_body(request, TranscriptionRequest)
     request_hash = fingerprint(OPERATION, body.model_dump(mode="json"))
     options = TranscriptionOptions.model_validate(body.model_dump(exclude={"file_id"}))
-    submit = _Submit(key_id, options, idem.settings, idem, request_hash)
+    submit = _Submit(principal.key_id, options, idem.settings, idem, request_hash, principal.remote_allowed)
 
     async def create() -> Answer:
+        headed = replace(submit, header=await reservations.peek(store, tenant, body.file_id))
         async with abegin(tenant) as conn:
-            job = await conn.run_sync(_for_file, tenant, body, submit)
-        return _answer(job)
+            job = await conn.run_sync(_for_file, tenant, body, headed)
+        return job_created(job)
 
     async def unused() -> str:
         return request_hash
@@ -262,6 +331,7 @@ class _Multipart:
     blobs: TenantBlobs
     idem: IdempotentCreate
     reader: forms.FormReader
+    remote_allowed: bool = False
 
     async def _fields(self) -> tuple[str | None, TranscriptionOptions]:
         upload = await self.reader.read()
@@ -286,11 +356,13 @@ class _Multipart:
             await conn.run_sync(_room_for_one_more, self.tenant, settings)
         filename, options = await self._fields()
         async with abegin(self.tenant) as conn:
-            await conn.run_sync(_plan_now, self.tenant, options, settings)
+            await conn.run_sync(_plan_now, self.tenant, options, settings, self.remote_allowed)
             await conn.run_sync(webhooks.check_job_endpoint, self.tenant, options.webhook_endpoint_id)
-        stored = await store_upload(self.blobs, (await self.reader.read()).file, settings.max_upload_bytes)
+        upload = (await self.reader.read()).file
+        header = await reservations.peek_upload(upload.file)
+        stored = await store_upload(self.blobs, upload, settings.max_upload_bytes)
         request_hash = self._hash(filename, options, stored.size, stored.sha256)
-        submit = _Submit(self.key_id, options, settings, self.idem, request_hash)
+        submit = _Submit(self.key_id, options, settings, self.idem, request_hash, self.remote_allowed, header)
         fields = FileFields(filename, None, None)
         try:
             async with abegin(self.tenant) as conn:
@@ -298,13 +370,13 @@ class _Multipart:
         except BaseException as exc:
             await discard_upload(self.blobs, stored, exc)
             raise
-        return _answer(job)
+        return job_created(job)
 
 
 def _room_for_one_more(conn: Connection, tenant: TenantContext, settings: Settings) -> None:
     """Before an upload is received: the queue takes a job, and the tenant has room for a
-    byte more (the job is admitted again with its size once stored)."""
-    admission.admit(conn, tenant, settings, pools=(pools.MEDIA, pools.INFERENCE), audio_ms=None)
+    byte more (the job is admitted again with its size and its pool once stored)."""
+    admission.admit(conn, tenant, settings, pools=(pools.MEDIA, *_only_pool(settings)), audio_ms=None)
     admission.check_storage(conn, tenant, settings, 1)
 
 
@@ -317,14 +389,16 @@ def _upload_and_submit(
     return submit(conn, tenant, file)
 
 
-async def create(
-    request: Request, tenant: TenantContext, key_id: uuid.UUID, store: BlobStore, idem: IdempotentCreate
-) -> Answer:
+async def create(request: Request, principal: Principal, store: BlobStore, idem: IdempotentCreate) -> Answer:
+    """The principal's key may send audio to remote engines when its ``remote_allowed`` is
+    set (its tenant's policy and the deployment's still apply)."""
+    tenant, key_id, remote_allowed = principal.tenant, principal.key_id, principal.remote_allowed
     await idem.precheck()
     media = forms.media_type(request)
     if media == forms.JSON:
-        return await _from_json(request, tenant, key_id, idem)
+        return await _from_json(request, principal, store, idem)
     if media != forms.MULTIPART:
         raise forms.unsupported(ACCEPTED)
     reader = forms.FormReader(request, FORM_PARTS, upload_body_limit(idem.settings))
-    return await create_from_upload(idem, _Multipart(tenant, key_id, store.for_tenant(tenant), idem, reader))
+    upload = _Multipart(tenant, key_id, store.for_tenant(tenant), idem, reader, remote_allowed)
+    return await create_from_upload(idem, upload)

@@ -19,7 +19,7 @@ from specivo_speech.api.v1.idempotency import IdempotentCreate, fingerprint
 from specivo_speech.api.v1.render import file_resource
 from specivo_speech.api.v1.schemas.common import ClientRef, Metadata, RequestModel
 from specivo_speech.api.v1.schemas.files import FileList, FileListQuery, FileName, FileResource, FileStatus
-from specivo_speech.api.v1.services import admission, audit_trail, forms, retention
+from specivo_speech.api.v1.services import admission, audit_trail, forms, retention, url_fetch
 from specivo_speech.api.v1.services.creates import (
     FILE,
     Answer,
@@ -36,13 +36,13 @@ from specivo_speech.core.retention import SourceExpiry, source_expiry
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.engine import abegin
-from specivo_speech.store.repos import deletions, files
+from specivo_speech.store.repos import deletions, files, url_fetches
 from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.idempotency import Created
 from specivo_speech.store.rows import FileRow
 
 OPERATION = "files.create"
-UPLOAD_PARTS = ("filename", "client_ref", "metadata", "ttl_seconds")
+UPLOAD_PARTS = ("filename", "client_ref", "metadata", "ttl_seconds", "notify_before_expiry")
 METADATA = TypeAdapter(Metadata)
 # ``ttl_seconds`` of an upload (added in 0.2.0); the deployment's cap applies as well.
 TTL_MIN_SECS = 60
@@ -56,6 +56,10 @@ class UploadFields(RequestModel):
     client_ref: ClientRef | None = None
     metadata: str | None = None
     ttl_seconds: int | None = Field(default=None, ge=TTL_MIN_SECS, le=TTL_MAX_SECS)
+    notify_before_expiry: bool = True
+
+
+_LATER_FIELDS = {"ttl_seconds": None, "notify_before_expiry": True}
 
 
 @dataclass(frozen=True)
@@ -64,16 +68,20 @@ class FileFields:
     client_ref: str | None
     metadata: dict[str, Any] | None
     ttl_seconds: int | None = None
+    notify_before_expiry: bool = True
 
     def fingerprint(self, size: int, sha256: str) -> str:
-        fields = {k: v for k, v in self.__dict__.items() if k != "ttl_seconds" or v is not None}
+        # The fields added after the first release only when they are used: a request without
+        # them has the fingerprint it always had.
+        unused = {name for name, default in _LATER_FIELDS.items() if getattr(self, name) is default}
+        fields = {k: v for k, v in self.__dict__.items() if k not in unused}
         return fingerprint(OPERATION, {**fields, "bytes": size, "sha256": sha256})
 
 
 def file_fields(texts: dict[str, str]) -> FileFields:
     fields = forms.form_fields(UploadFields, texts)
     metadata = forms.json_part(fields.metadata, METADATA, "metadata")
-    return FileFields(fields.filename, fields.client_ref, metadata, fields.ttl_seconds)
+    return FileFields(fields.filename, fields.client_ref, metadata, fields.ttl_seconds, fields.notify_before_expiry)
 
 
 # -- create ------------------------------------------------------------------------
@@ -135,6 +143,7 @@ def new_file(stored: StoredUpload, fields: FileFields, expiry: SourceExpiry) -> 
         metadata=fields.metadata,
         keep_secs=expiry.keep_secs,
         after_use=expiry.after_use,
+        notify_before_expiry=fields.notify_before_expiry,
     )
 
 
@@ -143,8 +152,11 @@ async def create(
 ) -> Answer:
     idem = IdempotentCreate(tenant, OPERATION, key, settings)
     await idem.precheck()
-    if forms.media_type(request) != forms.MULTIPART:
-        raise forms.unsupported({forms.MULTIPART})
+    media = forms.media_type(request)
+    if media == forms.JSON:
+        return await url_fetch.create(request, tenant, settings, idem)
+    if media != forms.MULTIPART:
+        raise forms.unsupported({forms.MULTIPART, forms.JSON})
     reader = forms.FormReader(request, UPLOAD_PARTS, upload_body_limit(settings))
     return await create_from_upload(idem, _Create(request, settings, store.for_tenant(tenant), idem, reader))
 
@@ -155,9 +167,10 @@ async def create(
 async def get(tenant: TenantContext, file_id: uuid.UUID) -> FileResource:
     async with abegin(tenant) as conn:
         row = await conn.run_sync(files.get, tenant, file_id)
+        fetches = await conn.run_sync(url_fetches.states, tenant, [file_id]) if row is not None else {}
     if row is None:
         raise not_found("file")
-    return file_resource(row)
+    return file_resource(row, fetches.get(row.id))
 
 
 def _matches(query: FileListQuery) -> Callable[[files.ScannedFile], bool]:
@@ -180,8 +193,9 @@ async def list_files(tenant: TenantContext, query: FileListQuery, settings: Sett
         scanned = await conn.run_sync(files.scan, tenant, before=before, client_ref=query.client_ref, budget=budget)
         page = paging.select_page(scanned, limit=query.limit, read=budget, matches=_matches(query), key=lambda r: r.id)
         rows = await conn.run_sync(files.get_many, tenant, [r.id for r in page.rows])
+        fetches = await conn.run_sync(url_fetches.states, tenant, [r.id for r in rows])
     cursor = paging.encode(page.next_position, filters) if page.next_position else None
-    return FileList(data=[file_resource(r) for r in rows], next_cursor=cursor)
+    return FileList(data=[file_resource(r, fetches.get(r.id)) for r in rows], next_cursor=cursor)
 
 
 # -- content -----------------------------------------------------------------------

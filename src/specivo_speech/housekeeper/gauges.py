@@ -1,10 +1,11 @@
 """The deployment-wide gauges, read from the database by the housekeeper.
 
 Every ``QUEUE_GAUGES_SECS`` (15 s) the housekeeper reads the open jobs by pool, the live
-workers and the pending webhook deliveries, and sets ``speech_jobs_queued``,
+workers and the webhooks that wait, and sets ``speech_jobs_queued``,
 ``speech_jobs_running``, ``speech_queued_audio_seconds``,
 ``speech_queue_oldest_wait_seconds``, ``speech_job_expired_leases``,
-``speech_workers_alive`` and ``speech_webhook_pending`` (``core.metrics``). One read
+``speech_workers_alive``, ``speech_webhook_pending`` and ``speech_webhook_suspended``
+(``core.metrics``). One read
 per interval whatever the number of API replicas or workers; several housekeepers each
 export the same values (take ``max`` across them in a query).
 
@@ -16,25 +17,35 @@ database's clock.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 
 from sqlalchemy import Connection
 
 from specivo_speech.core import metrics, pools
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import clock, jobs, webhook_deliveries, workers
+from specivo_speech.store.repos import clock, jobs, outbox, webhook_deliveries, workers
+from specivo_speech.store.repos.workers import LIVE_WORKER_SECS
 
 log = logging.getLogger("housekeeper.gauges")
 
 QUEUE_GAUGES_SECS = 15.0
-# A worker heard from within this many seconds is alive (as in GET /v1/admin/status).
-LIVE_WORKER_SECS = 300.0
+
+# ``speech_webhook_suspended{kind}``.
+DELIVERIES = "deliveries"
+EVENTS = "events"
+
+
+def prime_metrics() -> None:
+    """``speech_webhook_suspended`` of both kinds at 0."""
+    metrics.prime(metrics.WEBHOOK_SUSPENDED, [(DELIVERIES,), (EVENTS,)])
 
 
 class QueueGauges:
     """Sets the gauges from one read; remembers the label sets it has set."""
 
-    def __init__(self) -> None:
-        self._pools: set[str] = {pools.MEDIA, pools.INFERENCE}
+    def __init__(self, inference_pools: Iterable[str] = ()) -> None:
+        """``inference_pools``: those of ``INFERENCE_POOLS``, exported at 0 before their first job."""
+        self._pools: set[str] = {pools.MEDIA, pools.INFERENCE, *inference_pools}
         self._workers: set[tuple[str, str]] = set()
 
     def refresh(self) -> bool:
@@ -52,6 +63,7 @@ class QueueGauges:
         live = workers.list_live(conn, LIVE_WORKER_SECS)
         now = clock.now(conn)
         pending = webhook_deliveries.count_pending(conn)
+        suspended = {DELIVERIES: webhook_deliveries.count_suspended(conn), EVENTS: outbox.count_suspended(conn)}
         self._pools |= {metrics.label(name) for name in load}
         empty = jobs.PoolLoad()
         for name in self._pools:
@@ -70,3 +82,5 @@ class QueueGauges:
         for key in self._workers:
             metrics.WORKERS_ALIVE.labels(*key).set(alive.get(key, 0))
         metrics.WEBHOOK_PENDING.set(pending)
+        for kind, count in suspended.items():
+            metrics.WEBHOOK_SUSPENDED.labels(kind).set(count)

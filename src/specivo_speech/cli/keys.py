@@ -10,6 +10,7 @@
     specivo-speech tenants usage NAME [--from 2026-12-01] [--to 2027-01-01] [--group-by day,kind]
     specivo-speech tenants set NAME --transcript-days 90 --source-hours 72   # retention
     specivo-speech tenants set NAME --egress-allow 10.20.0.0/24   # webhooks: "none", "default"
+    specivo-speech tenants set NAME --url-fetch-prefixes https://media.example.com/in/   # "none", "default"
     specivo-speech tenants purge NAME --yes  # delete every file, job, key of a tenant
 
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize [--create-tenant]
@@ -17,6 +18,7 @@
     specivo-speech keys list [--tenant NAME]
     specivo-speech keys revoke PREFIX [--tenant NAME]
     specivo-speech keys limit PREFIX --requests-per-minute 120   # or "none"
+    specivo-speech keys create ... --allow-remote   # remote engines: `specivo-speech remote --help`
 
 Quotas (added in 0.3.0, ``core.quotas``): a tenant's own value wins over the deployment's
 default (``TENANT_*`` settings); 0 is no limit, ``default`` removes the tenant's value. A key
@@ -35,6 +37,12 @@ command's environment sets it); ``none``: public addresses only; ``default``: th
 deployment's ``EGRESS_TENANT_DEFAULT`` (all of ``EGRESS_ALLOW_CIDRS``, or none). The
 services narrow it to the deployment's allowance again at every check, so it never widens it.
 
+Fetch by URL (added in 0.4.0): ``--url-fetch-prefixes`` sets the URL prefixes the tenant may
+fetch from: a comma list, each inside one of the deployment's ``URL_FETCH_PREFIXES`` (as this
+command's environment sets it); ``none``: nothing; ``default``: the deployment's
+``URL_FETCH_TENANT_DEFAULT`` (all of ``URL_FETCH_PREFIXES``, or nothing). A URL must match
+both lists at every check, so the tenant's list never widens the deployment's.
+
 ``--operator`` makes a key of the deployment's operator (``GET /v1/admin/status``: every
 tenant's open jobs by pool, the live workers, database and blob store health). Give it to
 whoever runs the service, never to a tenant; keep it in a tenant of its own.
@@ -42,7 +50,7 @@ whoever runs the service, never to a tenant; keep it in a tenant of its own.
 A key is printed once, at creation; the database keeps only its hash. Several keys per
 tenant allow rotation: create a new one, move the caller over, revoke the old one.
 Arguments are parsed before anything that needs the server extra is imported, so
-``--help`` works on the base install. Connection settings: POSTGRES_*.
+``--help`` works on the base install. Connection settings: DATABASE_*.
 """
 
 from __future__ import annotations
@@ -98,6 +106,13 @@ def tenants_parser() -> argparse.ArgumentParser:
         help="private networks the tenant's webhooks may call: comma list of CIDRs inside EGRESS_ALLOW_CIDRS; "
         "'none': public addresses only; 'default': EGRESS_TENANT_DEFAULT",
     )
+    p.add_argument(
+        "--url-fetch-prefixes",
+        default=None,
+        metavar="PREFIXES",
+        help="URL prefixes the tenant may fetch files from: comma list, each inside URL_FETCH_PREFIXES; "
+        "'none': nothing; 'default': URL_FETCH_TENANT_DEFAULT",
+    )
     p = sub.add_parser(
         "quotas", help="show a tenant's own quotas and egress allowance (unset ones have the deployment's default)"
     )
@@ -134,6 +149,11 @@ def keys_parser() -> argparse.ArgumentParser:
     p.add_argument("--expires-in-days", type=int, default=None, help="the key stops working after this many days")
     p.add_argument("--requests-per-minute", type=int, default=None, help="the key's own rate limit (0 or unset: none)")
     p.add_argument("--create-tenant", action="store_true", help="create the tenant when it does not exist")
+    p.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="the key may send audio to remote engines its tenant allows (`specivo-speech remote --help`)",
+    )
     p = sub.add_parser("list", help="list keys (never the keys themselves)")
     p.add_argument("--tenant", default=None)
     p = sub.add_parser("limit", help="set or remove the rate limit of one key by its prefix")
@@ -226,12 +246,18 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.store.repos import tenants
 
     given = {kind: getattr(args, kind) for kind in KINDS if getattr(args, kind) is not None}
-    if args.max_priority is None and not given and not args.quota and args.egress_allow is None:
-        return _fail("give --quota, --max-priority, --egress-allow or a retention period (--transcript-days, ...)")
+    if not (given or args.quota) and all(
+        v is None for v in (args.max_priority, args.egress_allow, args.url_fetch_prefixes)
+    ):
+        return _fail(
+            "give --quota, --max-priority, --egress-allow, --url-fetch-prefixes or a retention period "
+            "(--transcript-days, ...)"
+        )
     try:
         retention = _retention_values(given)
         values = _quota_values(args)
         egress = _egress_value(args.egress_allow)
+        prefixes = _prefixes_value(args.url_fetch_prefixes)
     except ValueError as exc:
         return _fail(str(exc))
     row = tenants.get_by_name(conn, args.name)
@@ -243,6 +269,8 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
         tenants.set_retention(conn, row.id, kind, value)
     if egress is not _UNCHANGED:
         tenants.set_policy(conn, row.id, EGRESS_KEY, egress)
+    if prefixes is not _UNCHANGED:
+        tenants.set_policy(conn, row.id, URL_FETCH_KEY, prefixes)
     _audit(
         conn,
         "tenant.settings_changed",
@@ -251,12 +279,13 @@ def _set(conn: Any, args: argparse.Namespace) -> int:
         quotas=values or None,
         retention=retention or None,
         egress_allow_cidrs=None if egress is _UNCHANGED else ("default" if egress is None else egress),
+        url_fetch_prefixes=_shown_change(prefixes),
     )
     return 0
 
 
 # ``tenants.policy`` key of the egress allowance; a test keeps it equal to
-# ``webhooks.egress.TENANT_POLICY_KEY`` (that module needs the server extra).
+# ``net.egress.TENANT_POLICY_KEY`` (that module needs the server extra).
 EGRESS_KEY = "egress_allow_cidrs"
 _UNCHANGED: Any = object()
 
@@ -272,12 +301,12 @@ def _egress_value(text: str | None) -> Any:
         return None
     if word == "none":
         return []
-    from specivo_speech.core.settings_webhooks import WebhookSettings
-    from specivo_speech.webhooks.egress import parse_networks, within_any
+    from specivo_speech.core.settings_webhooks import EgressSettings
+    from specivo_speech.net.egress import parse_networks, within_any
 
     try:
         networks = parse_networks([part for part in text.split(",") if part.strip()])
-        allowed = parse_networks(WebhookSettings().egress_allow_cidrs)
+        allowed = parse_networks(EgressSettings().egress_allow_cidrs)
     except ValueError as exc:
         raise ValueError(f"--egress-allow: {exc}") from None
     outside = [str(n) for n in networks if not within_any(n, allowed)]
@@ -287,6 +316,46 @@ def _egress_value(text: str | None) -> Any:
             + (f" (not: {', '.join(outside)})" if outside else " (give at least one, or 'none')")
         )
     return [str(n) for n in networks]
+
+
+# ``tenants.policy`` key of the fetch-by-URL prefixes (``core.url_prefixes.TENANT_POLICY_KEY``).
+URL_FETCH_KEY = "url_fetch_prefixes"
+
+
+def _shown_change(value: Any) -> Any:
+    """A prefix list change as the audit row records it: None unchanged, "default" removed,
+    else how many prefixes (not the prefixes: they name hosts)."""
+    if value is _UNCHANGED:
+        return None
+    return "default" if value is None else len(value)
+
+
+def _prefixes_value(text: str | None) -> Any:
+    """``--url-fetch-prefixes`` as the value to store: a list of prefixes (``none``: an empty
+    list), None for ``default``, ``_UNCHANGED`` when not given. ``ValueError`` for a prefix
+    that is not one or lies outside the deployment's ``URL_FETCH_PREFIXES``."""
+    if text is None:
+        return _UNCHANGED
+    word = text.strip().lower()
+    if word in ("default", "none"):
+        return None if word == "default" else []
+    from specivo_speech.core.settings_fetch import UrlFetchSettings
+    from specivo_speech.core.url_prefixes import parse_prefixes, within
+
+    settings = UrlFetchSettings()
+    http = settings.url_fetch_allow_http_loopback
+    try:
+        prefixes = parse_prefixes([part for part in text.split(",") if part.strip()], http_loopback=http)
+    except ValueError as exc:
+        raise ValueError(f"--url-fetch-prefixes: {exc}") from None
+    allowed = parse_prefixes(settings.url_fetch_prefixes, http_loopback=http)
+    outside = [p.text for p in prefixes if not within(p, allowed)]
+    if outside or not prefixes:
+        raise ValueError(
+            "--url-fetch-prefixes: each prefix must lie inside URL_FETCH_PREFIXES"
+            + (f" (not: {', '.join(outside)})" if outside else " (give at least one, or 'none')")
+        )
+    return [p.text for p in prefixes]
 
 
 def _quota_values(args: argparse.Namespace) -> dict[str, int | float | None]:
@@ -330,21 +399,25 @@ def _show(conn: Any, args: argparse.Namespace) -> int:
         for name in quotas.QUOTAS:
             own = quotas.own_value(row.quotas, name)
             print(f"{name:28} {'default' if own is None else own}")
-        egress = row.policy.get(EGRESS_KEY)
-        if egress is None:
-            shown = "default"
-        elif isinstance(egress, list):
-            shown = ",".join(map(str, egress)) or "none"
-        else:
-            shown = repr(egress)
-        print(f"{EGRESS_KEY:28} {shown}")
+        for key in (EGRESS_KEY, URL_FETCH_KEY, "remote_vendors", "remote_regions"):
+            print(f"{key:28} {_policy_shown(row.policy.get(key))}")
         return 0
     return _usage(conn, row.id, args)
+
+
+def _policy_shown(value: Any) -> str:
+    if value is None:
+        return "default"
+    if isinstance(value, list):
+        return ",".join(map(str, value)) or "none"
+    return repr(value)
 
 
 def _usage(conn: Any, tenant_id: Any, args: argparse.Namespace) -> int:
     from datetime import UTC, datetime
 
+    from specivo_speech.core.retention import usage_kept_from
+    from specivo_speech.core.settings import RetentionSettings
     from specivo_speech.core.tenant import TenantContext
     from specivo_speech.store.repos import clock, usage
 
@@ -369,6 +442,13 @@ def _usage(conn: Any, tenant_id: Any, args: argparse.Namespace) -> int:
         print(
             f"{period:12} {row.kind or '-':14} {row.model_id or '-':28} {row.records:>8} "
             f"{row.audio_ms / 1000:>12.1f} {row.compute_ms / 1000:>12.1f}"
+        )
+    kept_from = usage_kept_from(now, RetentionSettings().retention_limits().usage_months)
+    if kept_from is not None and start < kept_from:
+        print(
+            f"note: usage records from before {kept_from:%Y-%m-%d} UTC may already be deleted "
+            "(RETENTION_USAGE_MONTHS): these sums may be incomplete",
+            file=sys.stderr,
         )
     return 0
 
@@ -409,6 +489,8 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
         return _fail(f"tenant {args.tenant!r} has a key named {args.name!r}; pick another name")
     expires_in = None if args.expires_in_days is None else args.expires_in_days * 86400
     row, key = keys.create(conn, context, name=args.name, scopes=scopes, expires_in_secs=expires_in)
+    if args.allow_remote:
+        keys.set_remote_allowed(conn, row.prefix, True)
     if rpm:
         keys.set_rate_limits(conn, row.prefix, {"requests_per_minute": rpm})
     _audit(
@@ -421,6 +503,7 @@ def _create_key(conn: Any, args: argparse.Namespace) -> int:
         operator=args.operator,
         expires_in_days=args.expires_in_days,
         requests_per_minute=rpm or None,
+        remote_allowed=args.allow_remote or None,
     )
     print(key)
     print(_STORE_HINT, file=sys.stderr)
@@ -442,13 +525,14 @@ def _limit(conn: Any, args: argparse.Namespace) -> int:
     if raw not in ("none", "0") and not (raw.isdigit() and 0 < int(raw) <= quotas.LIMIT_MAX):
         return _fail("--requests-per-minute takes a whole number or 'none'")
     limits = None if raw in ("none", "0") else {"requests_per_minute": int(raw)}
-    if not keys.set_rate_limits(conn, args.prefix, limits):
+    key = keys.active_by_prefix(conn, args.prefix)
+    if key is None or not keys.set_rate_limits(conn, args.prefix, limits):
         return _fail(f"no active key with prefix {args.prefix!r}")
     _audit(
         conn,
         "key.limit_changed",
-        _tenant_id_of(conn, args.prefix),
-        ("key_prefix", args.prefix),
+        key.tenant_id,
+        ("key", str(key.id)),
         prefix=args.prefix,
         requests_per_minute=limits["requests_per_minute"] if limits else 0,
     )
@@ -456,26 +540,17 @@ def _limit(conn: Any, args: argparse.Namespace) -> int:
     return 0
 
 
-def _tenant_id_of(conn: Any, prefix: str) -> Any:
-    from specivo_speech.store.repos import keys, tenants
-
-    owner = keys.owner_of_prefix(conn, prefix)
-    row = tenants.get_by_name(conn, owner) if owner is not None else None
-    return row.id if row is not None else None
-
-
 def _revoke(conn: Any, args: argparse.Namespace) -> int:
     from specivo_speech.store.repos import keys
 
-    owner = keys.owner_of_prefix(conn, args.prefix)
-    if owner is None:
+    key = keys.active_by_prefix(conn, args.prefix)
+    if key is None:
         return _fail(f"no active key with prefix {args.prefix!r}")
-    if args.tenant is not None and owner != args.tenant:
-        return _fail(f"key {args.prefix!r} belongs to tenant {owner!r}, not {args.tenant!r}; nothing revoked")
-    tenant_id = _tenant_id_of(conn, args.prefix)
+    if args.tenant is not None and key.tenant_name != args.tenant:
+        return _fail(f"key {args.prefix!r} belongs to tenant {key.tenant_name!r}, not {args.tenant!r}; nothing revoked")
     keys.revoke_by_prefix(conn, args.prefix)
-    _audit(conn, "key.revoked", tenant_id, ("key_prefix", args.prefix), prefix=args.prefix)
-    print(f"revoked {args.prefix} of tenant {owner}")
+    _audit(conn, "key.revoked", key.tenant_id, ("key", str(key.id)), prefix=args.prefix)
+    print(f"revoked {args.prefix} of tenant {key.tenant_name}")
     return 0
 
 

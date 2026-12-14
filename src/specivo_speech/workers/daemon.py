@@ -50,15 +50,16 @@ from typing import Any
 from specivo_speech.blob import scratch
 from specivo_speech.blob.base import BlobStore
 from specivo_speech.core import logs, metrics, pools, tracing
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.policy import MediaPolicy
-from specivo_speech.queue import claims, failures
+from specivo_speech.queue import claims, failures, recovery
 from specivo_speech.queue.claims import CANCELLED, LEASE_LOST
 from specivo_speech.queue.config import QueueConfig
 from specivo_speech.queue.wakeup import PollingWaiter, Waiter
 from specivo_speech.stages.errors import StageStopped
-from specivo_speech.store.engine import db_unreachable
+from specivo_speech.store.engine import db_unreachable, unreachable_reason
 from specivo_speech.store.rows import JobRow
 from specivo_speech.workers import conversion_job, edit_job, inference, media_job, transcribe_job
 from specivo_speech.workers.steps import HandedOver, LostClaim
@@ -72,8 +73,8 @@ from specivo_speech.workers.supervisor import (
 
 log = logging.getLogger("daemon.worker")
 
-CONVERSION = "conversion"
-EDIT = "edit"
+CONVERSION = pools.CONVERSION
+EDIT = pools.EDIT
 
 
 def _finished(job: JobRow, status: str) -> None:
@@ -104,8 +105,10 @@ class Worker:
     waiter: Waiter = field(default_factory=PollingWaiter)
     media_policy: MediaPolicy = field(default_factory=MediaPolicy)
     idle_unload_secs: float = 0
-    # Stop the loop (exit code 0) after this many seconds with no job; 0 never stops it.
+    # Stop the loop after this many seconds with no job (0: never), see ``exit_code``.
     idle_exit_secs: float = 0
+    # The exit code of a real idle exit (IDLE_EXIT_CODE); ``idled`` is set only by that exit.
+    idle_exit_code: int = 0
     # Monotonic time of the start or of the last job's end: where idleness is counted from.
     last_active: float = field(default_factory=time.monotonic)
     reconnect_delay: float = 2.0
@@ -116,6 +119,7 @@ class Worker:
     hurry: threading.Event = field(default_factory=threading.Event)
     # Set once a job was left running at shutdown (the process must exit).
     abandoned: bool = False
+    idled: bool = False
     abandoned_thread: JobThread | None = None
     # The tenants served last in the media pool, which yield their turn (``claims.TenantTurns``).
     # None: made from ``config.tenant_turns``.
@@ -136,11 +140,11 @@ class Worker:
                 delay = self.reconnect_delay
             except Exception as exc:
                 if db_unreachable(exc):
-                    log.warning("Database unreachable (%s); retrying in %.0fs", str(exc).strip()[:200], delay)
+                    log.warning("%s; retrying in %.0fs", unreachable_reason(exc), delay)
                     shutdown.wait(timeout=delay)
                     delay = min(delay * 2, _MAX_RECONNECT_DELAY)
                 else:
-                    log.exception("Worker loop error: %s", exc)
+                    log.exception("Worker loop error: %s", safe_error(exc))
                     shutdown.wait(timeout=self.config.poll_secs)
         log.info("Shutdown requested; worker loop stops")
 
@@ -157,6 +161,7 @@ class Worker:
             self.idle()
             if self._idle_exit_due():
                 log.info("No job for %.0f s (IDLE_EXIT_AFTER_SECS); stopping", self.idle_exit_secs)
+                self.idled = True
                 shutdown.set()
                 return False
             self.waiter.wait(self.config.poll_secs, shutdown)
@@ -187,7 +192,8 @@ class Worker:
             span.set("job.pool", job.pool)
             span.set("tenant.id", str(job.tenant_id))
             span.set("job.attempt", job.attempts + 1)
-            outcome = self._supervised(job, shutdown or threading.Event())
+            with recovery.IN_HAND.working_on(job.id):
+                outcome = self._supervised(job, shutdown or threading.Event())
             span.set("outcome", outcome)
         metrics.JOB_SECONDS.labels(metrics.label(job.type), metrics.label(job.pool)).observe(time.monotonic() - started)
 
@@ -232,7 +238,7 @@ class Worker:
             return stopped
         if isinstance(error, MediaRefused):
             # A refused upload is the file's fault, not the service's: no traceback.
-            log.info("Job %s refused its input: %s", job.id, error)
+            log.info("Job %s refused its input: %s", job.id, safe_error(error))
         else:
             # The stack without the exceptions' messages (they may quote content); the job
             # records a code and a fixed message.
@@ -277,7 +283,7 @@ class Worker:
             self.record_failure(job, error)
             return
         except Exception as exc:
-            log.warning("Could not record the failure of job %s at exit: %s", job.id, str(exc).strip()[:200])
+            log.warning("Could not record the failure of job %s at exit: %s", job.id, safe_error(exc))
         self._hand_back(job)
 
     # -- helpers -------------------------------------------------------------
@@ -287,7 +293,7 @@ class Worker:
             claims.hand_back(job, self.worker_id)
         except Exception as exc:
             # The lease runs out and the sweep returns the job (one lease loss).
-            log.warning("Could not hand job %s back: %s", job.id, str(exc).strip()[:200])
+            log.warning("Could not hand job %s back: %s", job.id, safe_error(exc))
 
     def _end_cancelled(self, job: JobRow) -> None:
         try:
@@ -296,7 +302,7 @@ class Worker:
                 return
         except Exception as exc:
             # The lease runs out; the sweep ends it ``cancelled`` (cancel_requested is set).
-            log.warning("Could not end job %s as cancelled: %s", job.id, str(exc).strip()[:200])
+            log.warning("Could not end job %s as cancelled: %s", job.id, safe_error(exc))
             return
         self._drop_work(job)
 
@@ -310,7 +316,7 @@ class Worker:
             self.record_failure(job, error)
         except Exception as inner:
             if db_unreachable(inner):
-                log.warning("Database unreachable while recording the failure of job %s; recording it later", job.id)
+                log.warning("%s; recording the failure of job %s later", unreachable_reason(inner), job.id)
                 self.unrecorded = (job, error)
                 return
             log.exception("Could not record the failure of job %s; handing it back", job.id)
@@ -323,7 +329,7 @@ class Worker:
             claims.report_state(self.worker_id, "idle", self._models())
             self.last_beat = time.monotonic()
         except Exception as exc:
-            log.warning("Could not reset the worker state: %s", exc)
+            log.warning("Could not reset the worker state: %s", safe_error(exc))
 
     def _models(self) -> list[str]:
         return self.manager.loaded_ids() if self.manager is not None else []
@@ -333,10 +339,16 @@ class Worker:
         if self.manager is None:
             return None
         try:
+            self.manager.warn_left_out()
             return self.manager.loadable()
         except OSError as exc:
-            log.warning("Could not list the installed models: %s", exc)
+            log.warning("Could not list the installed models: %s", safe_error(exc))
             return None
+
+    @property
+    def exit_code(self) -> int:
+        """The process's exit code after its loop: IDLE_EXIT_CODE after a real idle exit, else 0."""
+        return self.idle_exit_code if self.idled else 0
 
     def _idle_exit_due(self) -> bool:
         return self.idle_exit_secs > 0 and time.monotonic() - self.last_active >= self.idle_exit_secs

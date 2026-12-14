@@ -1,6 +1,6 @@
 [project]
 name = "specivo-speech"
-version = "0.3.0"
+version = "0.4.0"
 description = "Self-hosted speech-to-text HTTP service: batch transcription and realtime recognition"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
@@ -45,6 +45,15 @@ server = [
     "sqlalchemy[asyncio]==2.0.36",
     "alembic==1.18.4",
     "python-multipart==0.0.34",
+]
+
+# --------------------------------------------------------------------------
+# The single-user local profile (`specivo-speech local`): the async driver of its SQLite
+# file. The sync driver is Python's own sqlite3. Installed next to `server` and an engine
+# extra. 0.21: SQLAlchemy 2.0.36 relies on the connection being a thread, which 0.22 is not.
+# --------------------------------------------------------------------------
+local = [
+    "aiosqlite==0.21.0",
 ]
 
 # --------------------------------------------------------------------------
@@ -137,7 +146,7 @@ s3 = [
 ]
 
 # --------------------------------------------------------------------------
-# OpenTelemetry tracing (core.tracing). Optional: without it, or with OTEL_ENABLED=false,
+# OpenTelemetry tracing (core.tracing), in every image. Optional: without it, or with OTEL_ENABLED=false,
 # no span is made and nothing is exported. Spans go over OTLP/HTTP to
 # OTEL_EXPORTER_OTLP_ENDPOINT (read by the exporter itself).
 # --------------------------------------------------------------------------
@@ -221,6 +230,10 @@ asyncio_mode = "auto"
 markers = [
     "s3: runs against the S3-compatible test server",
     "contract: Schemathesis requests generated from the OpenAPI document",
+    "pgbouncer: also run through PgBouncer in transaction and session mode (make test-pgbouncer)",
+    "both_dialects: also runs on SQLite (SPEECH_TEST_DB=sqlite, the CI job test-sqlite)",
+    "pg_only: a PostgreSQL feature; skipped on SQLite",
+    "listen: needs LISTEN/NOTIFY delivery (skipped behind a transaction pooler)",
 ]
 asyncio_default_fixture_loop_scope = "function"
 
@@ -303,7 +316,7 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "engines import only core, registry and stages"
+name = "engines import only core, registry and stages (remote engines also net.egress)"
 type = "forbidden"
 source_modules = ["specivo_speech.engines"]
 forbidden_modules = [
@@ -316,6 +329,35 @@ forbidden_modules = [
     "specivo_speech.transcript",
     "specivo_speech.media",
     "specivo_speech.cli",
+    "specivo_speech.blob",
+    "specivo_speech.housekeeper",
+    "specivo_speech.urlfetch",
+    "specivo_speech.webhooks",
+    "specivo_speech.net.vendor_credentials",
+]
+
+[[tool.importlinter.contracts]]
+name = "net (egress checks, vendor credentials) imports only core"
+type = "forbidden"
+source_modules = ["specivo_speech.net"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.blob",
+    "specivo_speech.store",
+    "specivo_speech.queue",
+    "specivo_speech.registry",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.pipeline",
+    "specivo_speech.stages",
+    "specivo_speech.transcript",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.webhooks",
+    "specivo_speech.housekeeper",
+    "specivo_speech.urlfetch",
+    "specivo_speech.cli",
+    "fastapi",
 ]
 
 [[tool.importlinter.contracts]]
@@ -369,7 +411,11 @@ source_modules = [
     "specivo_speech.cli",
     "specivo_speech.housekeeper",
 ]
-forbidden_modules = ["specivo_speech.store.tables"]
+forbidden_modules = [
+    "specivo_speech.store.tables",
+    "specivo_speech.store.tables_base",
+    "specivo_speech.store.tables_outbound",
+]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
@@ -427,6 +473,25 @@ forbidden_modules = [
     "specivo_speech.pipeline",
     "specivo_speech.realtime",
     "specivo_speech.workers",
+    "specivo_speech.cli",
+    "fastapi",
+]
+
+[[tool.importlinter.contracts]]
+name = "urlfetch (the outbound GET of fetch by URL) imports only core and the egress checks"
+type = "forbidden"
+source_modules = ["specivo_speech.urlfetch"]
+forbidden_modules = [
+    "specivo_speech.api",
+    "specivo_speech.blob",
+    "specivo_speech.store",
+    "specivo_speech.queue",
+    "specivo_speech.engines",
+    "specivo_speech.media",
+    "specivo_speech.pipeline",
+    "specivo_speech.realtime",
+    "specivo_speech.workers",
+    "specivo_speech.housekeeper",
     "specivo_speech.cli",
     "fastapi",
 ]

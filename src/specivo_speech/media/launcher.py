@@ -10,8 +10,8 @@ In order:
 1. **Linux:** ``PR_SET_PDEATHSIG`` (SIGKILL when the spawning thread dies), then the
    parent pid must still be the runner's (it may have died before the call).
 2. **Limits** (``setrlimit``): address space, CPU time (soft; the hard limit one second
-   later), file size, no core dumps. A value above the current hard limit is clamped
-   to it, never skipped.
+   later), file size, the stack of a thread (``_STACK_BYTES``), no core dumps. A value above
+   the current hard limit is clamped to it, never skipped.
 3. **Landlock** (Linux 5.13+, ``sandbox`` ``required`` or ``best_effort``): the tool may
    execute and read the system's program and library directories, read the dynamic
    linker's cache, and touch the files of this one call (``grants``): read its input,
@@ -454,11 +454,17 @@ def _apply_seccomp(libc: ctypes.CDLL, mode: str) -> None:
             raise
 
 
+# The stack of each thread counts in full against the address space. A machine may give 16 MB or
+# more, which the tool's threads would take from the memory its work needs.
+_STACK_BYTES = 8 * 1024 * 1024
+
+
 def _set_limits(limits: dict[str, int]) -> None:
     wanted = (
         (resource.RLIMIT_AS, limits.get("memory", -1), 0),
         (resource.RLIMIT_CPU, limits.get("cpu", -1), 1),
         (resource.RLIMIT_FSIZE, limits.get("fsize", -1), 0),
+        (resource.RLIMIT_STACK, _STACK_BYTES, 0),
         (resource.RLIMIT_CORE, 0, 0),
     )
     for res, value, extra in wanted:

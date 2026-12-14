@@ -19,7 +19,8 @@ from specivo_speech.media import convert as media_convert
 from specivo_speech.media.convert import Expectation, Target, check_output, convert, targets, template
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.probe import AudioStream, MediaInfo
-from specivo_speech.media.runner import INPUT, OUTPUT
+from specivo_speech.media.runner import INPUT, OUTPUT, RunResult
+from specivo_speech.media.timeline import Reading
 from specivo_speech.media.verify import decoded_ms, parse_progress
 from tests import media_samples
 
@@ -145,19 +146,29 @@ def test_the_command_is_built_from_fixed_strings_and_numbers_only() -> None:
         {"preset": "playback", "channels": "split", "loudness": "speech", "stream": 1, "start_ms": 1500, "end_ms": 4000}
     )
     target = targets(options, STEREO)[1]
-    args = template(options, target, max_secs=3600.0, threads=2)
+    reading = Reading(start_ms=1500, end_ms=4000, seek_ms=1500)
+    args = template(options, target, max_secs=3600.0, threads=2, reading=reading)
     assert args[args.index("-ss") + 1] == "1.500" and args.index("-ss") < args.index("-i")
-    assert args[args.index("-t") + 1] == "2.500"
     assert args[args.index("-map") + 1] == "0:a:1"
-    assert args[args.index("-af") + 1] == "pan=mono|c0=c1," + media_convert.LOUDNORM + ",aresample=async=1"
+    chain = str(args[args.index("-af") + 1])
+    assert chain == (
+        f"pan=mono|c0=c1,{reading.filters(3_601_000)},{media_convert.LOUDNORM},aresample=async=1,atrim=duration=2.500"
+    )
+    assert chain.count("atrim=duration=2.500") == 2 and "atrim=start=0.000:end=2.520" in chain
     assert args[-1] is OUTPUT and INPUT in args
     for flag in ("-vn", "-sn", "-dn", "-map_metadata", "-map_chapters"):
         assert flag in args
     plain = template(
-        conversions.parse({"preset": "archive"}), targets(conversions.parse({"preset": "archive"}), STEREO)[0], 10.0, 1
+        conversions.parse({"preset": "archive"}),
+        targets(conversions.parse({"preset": "archive"}), STEREO)[0],
+        10.0,
+        1,
+        Reading(),
     )
-    assert plain[plain.index("-af") + 1] == "aresample=async=1"  # the gap fill only
-    assert "-ss" not in plain and plain[plain.index("-t") + 1] == "11.000"
+    assert str(plain[plain.index("-af") + 1]).endswith(
+        ",asetpts='min(PTS,STARTPTS+13/TB)',aresample=async=1,atrim=duration=11.000"
+    )
+    assert "-ss" not in plain and "-t" not in plain
 
 
 # -- the checks --------------------------------------------------------------------------------
@@ -348,7 +359,7 @@ def test_a_tool_killed_from_outside_passes_through_and_leaves_only_the_input(
 
     def killed(*args, **kwargs):
         (work / "output-0.webm").write_bytes(b"partial")
-        raise ToolFailed("signal", ToolResult(returncode=-9, stdout=b"", stderr="", seconds=0.1))
+        raise ToolFailed(RunResult.SIGNAL, ToolResult(returncode=-9, stdout=b"", stderr="", seconds=0.1))
 
     monkeypatch.setattr(media_convert, "run_media_tool", killed)
     with pytest.raises(ToolFailed) as caught:
@@ -498,18 +509,21 @@ def test_a_sample_rate_change_keeps_every_sample(work: Path, preset: str) -> Non
 def test_a_preset_whose_encoder_the_worker_lacks_is_refused_before_ffmpeg_runs(work: Path) -> None:
     source = _input(work, media_samples.tone(work.parent / "t.wav"))
     flac_only = MediaPolicy(threads=1, encoders=frozenset({"flac"}))
-    for given in ({"preset": "playback"}, {"preset": "playback-aac"}):
+    no_webm = MediaPolicy(threads=1, encoders=frozenset({"flac", "libopus", "-webm"}))
+    cases = (("playback", flac_only), ("playback-aac", flac_only), ("playback", no_webm))
+    for preset, policy in cases:
         with pytest.raises(MediaRefused) as caught:
-            convert(source, work, conversions.parse(given), flac_only)
+            convert(source, work, conversions.parse({"preset": preset}), policy)
         assert caught.value.code == "preset_unavailable"  # not unsupported_input: the file is fine
     assert _left(work) == ["input"]
     assert convert(source, work, conversions.parse({"preset": "archive"}), flac_only).outputs
+    assert convert(source, work, conversions.parse({"preset": "playback", "container": "ogg"}), no_webm).outputs
 
 
 def test_an_unchecked_worker_tries_every_preset(work: Path) -> None:
-    MediaPolicy().require_encoder("libopus")  # encoders None: not checked
+    MediaPolicy().require_writer("libopus", "webm")  # encoders None: not checked
     with pytest.raises(MediaRefused):
-        MediaPolicy(encoders=frozenset()).require_encoder("libopus")
+        MediaPolicy(encoders=frozenset()).require_writer("libopus", "webm")
 
 
 # -- the checks shared with the API -------------------------------------------------------------------

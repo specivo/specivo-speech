@@ -1,8 +1,8 @@
 """What every process starts with: its metrics, tracing and probe server.
 
 ``start(process, settings, ready)`` is called once at the start of the API, the realtime
-worker, the daemon and the housekeeper (``process``: ``api``, ``realtime``, ``daemon``,
-``housekeeper``); ``Observed.stop()`` at their end flushes spans and closes the server.
+worker, the daemon and the housekeeper (``process``: ``api``, ``realtime``, ``housekeeper``,
+or a worker's ``core.pools.process_name``); ``Observed.stop()`` at their end flushes spans and closes the server.
 The log lines are set up before, by each command's entry point (``core.logs.configure``),
 so the start's own lines already have their format.
 
@@ -14,9 +14,10 @@ the housekeeper): ready once registered and while its last heartbeat succeeded w
 
 from __future__ import annotations
 
+import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 
 from specivo_speech.core import metrics, probe_server, tracing
@@ -34,8 +35,16 @@ class Observed:
         tracing.shutdown()
 
 
+def drop_empty_otel_variables(environ: MutableMapping[str, str] = os.environ) -> None:
+    """An empty ``OTEL_*`` variable is a value to the OpenTelemetry SDK (an empty endpoint), so
+    the variables set to nothing are removed: the SDK then sees them unset."""
+    for name in [name for name, value in environ.items() if name.startswith("OTEL_") and value == ""]:
+        del environ[name]
+
+
 def start(process: str, settings: ObservabilitySettings, ready: Callable[[], bool] = lambda: True) -> Observed:
     """Metrics and tracing; then the probe server (``METRICS_PORT``)."""
+    drop_empty_otel_variables()
     metrics.configure(tenant_label=settings.metrics_tenant_label)
     metrics.started(process, release_version())
     tracing.setup(process, settings)

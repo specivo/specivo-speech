@@ -13,7 +13,7 @@ gives every frame the time of the samples before it, so ``out_time_us`` is the n
 of samples over the sample rate. A gap in the file's timestamps adds nothing; the
 usage record of a conversion is this duration. It is used on the service's own outputs,
 whose sample rate is fixed (a rate change mid-stream restarts the count: see
-``media.convert.GAP_FILL``).
+``media.timeline``).
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import logging
 from collections.abc import Callable
 from pathlib import Path
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media.formats import FILE_DECODE, InputGuard
 from specivo_speech.media.policy import MediaPolicy
@@ -87,8 +88,8 @@ def decoded_ms(
     except ToolFailed as exc:
         if exc.reason == "signal":
             raise
-        log.debug("The output did not decode: %s", exc.result.stderr[-2000:])
+        log.debug("The output did not decode: %s", safe_error(exc))
         if exc.reason in LIMIT_REASONS:
-            raise MediaRefused("media_limit_exceeded", f"decode check {exc.reason}") from exc
+            raise MediaRefused("media_limit_exceeded", f"decode check {exc.reason}", limit=exc.reason) from exc
         raise MediaRefused("media_check_failed", f"decode check {exc.reason}", crashed=exc.reason == "crash") from exc
     return parse_progress(result.stdout)

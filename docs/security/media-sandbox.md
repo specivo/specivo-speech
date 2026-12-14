@@ -9,7 +9,8 @@ flowchart TB
   U["Uploaded file"] --> P["media/runner.py: the only code that starts a process"]
   P --> W["Whitelists: protocol file or pipe,<br/>plain containers, audio decoders only"]
   W --> L["Per run (Linux): rlimits, Landlock rules<br/>for exactly the files of this call,<br/>no TCP, no signals out"]
-  L --> T["ffprobe / ffmpeg"]
+  L --> S["Per run (Linux, 0.3.0): seccomp filter:<br/>no sockets, no new processes"]
+  S --> T["ffprobe / ffmpeg"]
   T --> K["After the run: the process group and<br/>anything it left behind are killed"]
   K --> O["Output copied out and checked again"]
   O --> C["Container: non-root, read-only root,<br/>no capabilities, pids and memory limits,<br/>network with the database only"]
@@ -20,7 +21,11 @@ flowchart TB
 ffmpeg and ffprobe run only through `media.runner.run_media_tool`. No other module starts a
 process, and a test checks the source for it. Every run uses:
 
-- argument templates with slots, never a shell;
+- argument templates with slots, never a shell, with exactly one input (`-i`). The only runs
+  without an input are the queries `ffmpeg -version`, `ffmpeg -encoders` (since 0.3.0) and
+  `ffmpeg -muxers`, which read no file: a media worker runs the last two once at start, in a
+  directory of its own under `SCRATCH_DIR`, to record which conversion presets and formats its ffmpeg can
+  write, and `doctor` reads the version. They go through the same runner, launcher and sandbox;
 - whitelists of protocols (`file` for jobs, `pipe` for the realtime worker; no network
   protocols, no playlists or concat scripts), of containers and of codecs;
 - paths only inside the job's own scratch directory (made with mode 0700, removed on every way
@@ -39,12 +44,12 @@ decodes allows audio decoders only.
 On Linux each tool run is started by a small launcher that, before running the tool:
 
 - sets the parent-death signal and checks its parent is still alive;
-- sets resource limits (address space, CPU, file size, no core dumps);
+- sets resource limits (address space, CPU, file size, 8 MB for the stack of a thread, no core dumps);
 - applies **Landlock** rules for exactly this call:
     - the tool may execute and read the system directories;
     - a probe may read its input file;
     - a conversion may read its input and write one output file that the worker created
-      beforehand; the M4A output of the `playback-aac` preset may also be read back by the tool
+      beforehand; an M4A output may also be read back by the tool
       (the muxer moves its index to the front of the file it wrote: added in 0.2.0), and
       nothing else;
     - an edit's decode (added in 0.2.0) may read its input and write one raw PCM file; its
@@ -66,7 +71,11 @@ per-run token (a tool cannot fake it), and the tool does not run.
 |---|---|
 | `required` | Default on Linux. A process that runs media tools (the daemon, the realtime worker) refuses to start below Landlock ABI 4 (Linux 6.7), and warns below ABI 6 (Linux 6.12) that a tool could signal it |
 | `best_effort` | Use what the kernel offers; a warning at start names each missing protection |
-| `off` | Limits only. Default on other systems (macOS has no Landlock); for development only |
+| `off` | Limits only. Default on other systems (macOS has no Landlock). For development, and for [the local profile](../operators/local-profile.md#transcribe-only-files-you-trust) on macOS |
+
+Without the sandbox a file that exploits a decoder has every right of the account that runs the
+service. A server for other people's files needs `required`. The local profile on macOS logs a
+warning at every start: it is for files from sources you trust.
 
 Landlock must be enabled in the kernel's LSM list and allowed by the container runtime's seccomp
 profile (Docker's default profile allows it).
@@ -91,15 +100,16 @@ claims more than it holds, or that does not hold what the request asked for fail
 `media_check_failed` ([Conversions](../integrators/conversions.md#verification)).
 
 What a conversion request can change in a command is closed: the preset picks one of four fixed
-formats, and the options enter only as validated integers (the stream index, the channel of a
+formats, or (since 0.4.0) a `format` one combination of a table in code: its codec, container, sample rate
+and bit rate are looked up there, and a request with any other value is refused. The options enter only as validated integers (the stream index, the channel of a
 `split` in the `pan` filter, the clip as `-ss` and `-t` with three decimals) or as one of two
 fixed filter strings (`loudness`). No request string reaches a codec, a muxer, a filter graph or
 an option name.
 
 An edit job (added in 0.2.0, [Edits](../integrators/edits.md)) builds no filter graph from the
 request. Its ranges never reach ffmpeg: one run decodes the chosen stream to raw PCM (`-map
-0:a:N`, a fixed sample format, rate and channel count from the output preset, `-t` from the
-time budget), the worker applies the ranges to the samples itself (silence, the tone, the
+0:a:N`, a fixed sample format, rate and channel count from the output's format, for one output per
+channel the channel's number in the `pan` filter, a length from the time budget), the worker applies the ranges to the samples itself (silence, the tone, the
 fades and the cuts, in Python on a memory map of that file), and a second run encodes the
 output from raw PCM. That encode allows only the raw `s16le` and `s32le` demuxers and the
 matching PCM decoders, and the file protocol: whatever the client's file holds never reaches
@@ -135,15 +145,34 @@ header: FLAC, 16-bit PCM, 16 kHz, mono. Anything else fails the job with `unsupp
 | An output that fails its checks | `media_check_failed` |
 | Killed from outside (SIGKILL) | Retried once |
 
-The time budget of a conversion never exceeds what the file's size can hold at
-`MEDIA_MIN_BITRATE_KBPS`, so a small file cannot claim hours of CPU.
+The time budget of a media job never exceeds what the file's size can hold at
+`MEDIA_MIN_BITRATE_KBPS` (16), so a small file cannot claim hours of CPU, or have hours of silence
+written into a jump of its timestamps. MP3 and the voice codecs (Opus, AMR, GSM) are used below that
+rate, so they have lower bounds of their own: 8 kbit/s for MP3; for a voice codec 0.2 kbit/s when the
+file states its length and 2 kbit/s when it does not, per channel above two channels. What a file
+costs still grows only with its size: 10 KB of Opus get at most 400 seconds of audio, and no file
+more than `MEDIA_MAX_DURATION_SECS`. A file whose exact length does not fit is refused right after
+the probe. The recognition copy of a transcription is bounded the same way; only a recording without
+gaps that really holds more audio is written past it. Before a run, ffprobe lists the times of the
+audio's packets (nothing is decoded): when an exact header and that list do not explain why a
+recognition copy is longer, the copy without silence is used, or the job fails. The list is read as it
+arrives and takes next to no memory: sums are kept, and up to 10,000 gaps (a clip of a file with more is
+decoded from the start of the file). It may hold 512 MB and take the time of the run itself. Past that a
+conversion or an edit fails with `media_limit_exceeded`, as a wrong length would not be seen; a
+transcription goes on without the list and logs a warning.
+
+ffmpeg keeps the silence it writes into one gap in memory. It is never asked to fill further than the
+run may write, and when a gap does not fit in `MEDIA_TOOL_MEMORY_MB` the job fails with
+`media_limit_exceeded`: ffmpeg itself would go on with a shorter gap and exit with success, so the
+runner looks for its message.
 
 Added in 0.2.0 for conversion jobs:
 
-- **An output holds at most the time budget**, plus its tolerance and a second (`-t` and the
-  output size limit are both set from it, not from `MEDIA_MAX_DURATION_SECS`). A header that
+- **An output holds at most the time budget**, plus its tolerance and a second (the
+  length in samples and the output size limit are both set from it, not from `MEDIA_MAX_DURATION_SECS`). A header that
   understates the length cannot make ffmpeg write hours; the output then fails its check
-  against the header (`media_check_failed`).
+  against the header (`media_check_failed`). An output that fills the budget fails the same way,
+  whatever the header says, so a recording is never cut silently.
 - **The outputs of one job share one allowance:** `MEDIA_MAX_OUTPUT_BYTES` (4 GiB) of output
   in all, and twice one output's wall time. Each output's limits are capped by what is left,
   so `split` into 8 channels cannot multiply them. A job past it fails with
@@ -211,7 +240,8 @@ launcher's self-test (`python -I -S media/launcher.py --self-test`: a Unix and a
 `best_effort` warns and goes on without it.
 
 `make sandbox-test` runs the sandbox tests inside the `api` image (Docker's default seccomp
-profile; `SECCOMP=unconfined` without it), as CI does: UDP, Unix and netlink sockets fail, `fork`
+profile; `SECCOMP=unconfined` without it), as CI does, with
+pytest installed at the versions and hashes of `uv.lock` (`tests/sandbox-requirements.txt`): UDP, Unix and netlink sockets fail, `fork`
 and `posix_spawn` fail, and ffmpeg decodes with `-threads 2`.
 
 ## Checking a deployment

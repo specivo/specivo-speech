@@ -8,6 +8,12 @@ request.
   generated from the service's own model, so the two cannot disagree.
 - Get it with `GET /v1/jobs/{id}/transcript` or `GET /v1/transcripts/{id}` (the id is the job's
   `result.transcript_id`).
+- An edit with `retime_transcript_id` makes a new transcript for its output (added in 0.4.0; its id is
+  `result.retimed_transcript_id`): the same format, without what was said in the edited ranges.
+  See [The output's transcript](edits.md#the-outputs-transcript).
+- The document carries no expiry, so its format stays the same. The job shows when retention
+  deletes it, in `result.transcript_expires_at` (added in 0.3.0; see
+  [Following a job](polling.md#job-status)).
 
 ## Example
 
@@ -101,13 +107,13 @@ A short English meeting with two speakers, recognised by `whisper-small`, aligne
 | `id`, `job_id`, `created_at` | The transcript, the job that made it, and when |
 | `complete` | `true` for a finished transcript |
 | `client_ref`, `metadata` | As submitted with the job; the service never reads them |
-| `source` | The file the job transcribed: `file_id`, `duration_ms`, `channels`, and `timeline`, the file whose playback the times refer to |
+| `source` | The file the job transcribed: `file_id`, `duration_ms`, `channels`, and `timeline`, the file whose playback the times refer to. In a re-timed transcript `duration_ms` is the edited file's, `timeline.file_id` that file (of an edit with one output per channel the first; the times are those of all of them), `timeline.edit_id` the edit job and `timeline.derived_from` the transcript it was made from |
 | `request` | The effective options after defaults: language, tier, pins, `word_timings`, `diarization`, retention; with detection also `language_candidates`, `code_switching` and `models.recognition_by_language` (added in 0.2.0) |
 | `languages[]` | Each language with its speech time and share, largest first |
 | `stages[]` | What ran: one record per stage (see below) |
 | `speakers[]` | `S1`, `S2`, ... in order of first speech, with a generic `label` ("Speaker 1"), speech time, segment count and a sample range to play |
 | `segments[]` | The text, in time order (see below) |
-| `warnings[]` | What a preferred stage could not do |
+| `warnings[]` | What a preferred stage could not do. In a re-timed transcript also `text_not_trimmed` (added in 0.4.0), with `segment_ids`: segments whose text was kept whole and may hold what an edited range removed |
 | `stats` | `segment_count`, `word_count` (whitespace-separated tokens), `speech_ms` |
 
 ### Segments
@@ -115,15 +121,15 @@ A short English meeting with two speakers, recognised by `whisper-small`, aligne
 | Field | Meaning |
 |---|---|
 | `id` | The segment's position from 0 |
-| `start_ms`, `end_ms` | Integer milliseconds from the start of the timeline's file; `end_ms > start_ms` |
+| `start_ms`, `end_ms` | Integer milliseconds from the start of the timeline's file, the moment a player shows as 0 ([where time 0 is](conversions.md#where-time-0-is)); `end_ms > start_ms` |
 | `speaker` | An id from `speakers`, or `null` without diarization |
 | `language` | The language the segment was routed to and recognised as. With `code_switching: segments` it is detected per chunk, so segments of one transcript may differ ([Languages](languages.md)) |
 | `text` | Display text: punctuated where the recogniser punctuates, Unicode NFC, single spaces |
-| `text_raw` | The recogniser's plain form (no punctuation or casing) when it has one, else `null` |
+| `text_raw` | The recogniser's plain form (no punctuation or casing) when it has one, else `null`. Always `null` in a re-timed transcript (added in 0.4.0) |
 | `confidence` | 0 to 1, comparable only within one recogniser, or `null` |
 | `words` | `null` when unknown, else a non-empty list of `{w, start_ms, end_ms, conf}` inside the segment; `w` is the word as it appears in `text`, with its punctuation |
 | `word_timings` | Where the word times came from: `native` (the recogniser), `aligned` (the aligner), `unavailable`, `failed`, `not_requested` |
-| `flags` | Known values: `forced_cut` (the segment touches a cut made inside speech, where no pause was near enough), `overlap`, `low_confidence`; the list may grow |
+| `flags` | Known values: `forced_cut` (the segment touches a cut made inside speech, where no pause was near enough), `overlap`, `low_confidence`; added in 0.4.0, in a re-timed transcript: `edited` (an edited range touches the segment; the words in it are gone) and `edited_range_overlap` (an edited range touches it, or may, and its words have no usable times: the text is whole); the list may grow |
 
 A segment is at most 30 seconds long, never spans two speakers, and ends at a sentence end when
 the text is punctuated.
@@ -134,7 +140,10 @@ Each record has `stage` (`vad`, `language_id`, `recognition`, `alignment`, `diar
 `punctuation`), `status` and, when it ran, `model`, `library` (with its version), `location`,
 `device` and `duration_ms`. Added in 0.2.0: `language_id` has `candidates` (when the request
 gave them) and `detected`, the languages found with their `share`, largest first; `alignment`
-has `skipped_languages` when some languages had no aligner.
+has `skipped_languages` when some languages had no aligner. Added in 0.4.0: a stage that ran on
+a remote engine (a vendor's speech API, only when the deployment, the tenant and the key allow
+it) has `location: remote`, `vendor` and, when known, `region`, and no `device`; every other
+stage has `location: local`.
 
 | `status` | `reason` | Meaning |
 |---|---|---|

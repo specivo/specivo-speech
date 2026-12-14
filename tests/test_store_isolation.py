@@ -30,6 +30,7 @@ from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store import guard
 from specivo_speech.store.engine import abegin, async_engine, begin
 from specivo_speech.store.repos import (
+    audit,
     claiming,
     clock,
     consumption,
@@ -41,12 +42,17 @@ from specivo_speech.store.repos import (
     jobs,
     keys,
     outbox,
+    parking,
     purges,
+    recognize_calls,
     tenants,
     transcripts,
+    url_fetches,
     usage,
+    vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
+    webhook_sends,
     workers,
 )
 from specivo_speech.store.repos._rows import identity
@@ -57,8 +63,13 @@ from specivo_speech.store.tables import jobs as jobs_table
 from specivo_speech.store.tables import transcripts as transcripts_table
 from tests import helpers
 from tests.conftest import Tenant
+from tests.databases import ON_SQLITE
+
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 REPOSITORIES: tuple[ModuleType, ...] = (
+    audit,
     claiming,
     clock,
     consumption,
@@ -70,12 +81,17 @@ REPOSITORIES: tuple[ModuleType, ...] = (
     jobs,
     keys,
     outbox,
+    parking,
     purges,
+    recognize_calls,
     tenants,
     transcripts,
+    url_fetches,
     usage,
+    vendor_credentials,
     webhook_deliveries,
     webhook_endpoints,
+    webhook_sends,
     workers,
 )
 
@@ -181,6 +197,7 @@ def test_update_and_delete_need_the_filter(north: Tenant, south: Tenant) -> None
     _refused(north.context, delete(jobs_table).where(jobs_table.c.tenant_id == south.id), "Delete")
 
 
+@pytest.mark.pg_only  # DELETE .. USING
 def test_update_from_and_delete_using_another_table_need_its_filter(north: Tenant) -> None:
     """The extra FROM tables of UPDATE .. FROM and DELETE .. USING are checked too."""
     joined = (jobs_table.c.tenant_id == north.id, jobs_table.c.input_file_id == files_table.c.id)
@@ -291,7 +308,11 @@ def test_every_tenant_table_is_marked() -> None:
         "idempotency_keys",
         "webhook_endpoints",
         "webhook_deliveries",
+        "webhook_send_buckets",
         "deletion_receipts",
+        "recognize_calls",
+        "url_fetches",
+        "vendor_credentials",
     }
     assert all(t.info.get("tenant_scoped") for t in TENANT_TABLES)
 
@@ -335,8 +356,14 @@ def _file(conn: Connection, tenant: Tenant):
 
 def _job(conn: Connection, tenant: Tenant, input_file_id: uuid.UUID | None = None, key_id: uuid.UUID | None = None):
     return jobs.create(
-        conn, tenant.context, jobs.NewJob(id=new_id(), request={}, input_file_id=input_file_id, key_id=key_id)
+        conn,
+        tenant.context,
+        jobs.NewJob(id=new_id(), request={}, input_file_id=input_file_id, key_id=key_id, trace_parent=None),
     )
+
+
+# SQLite does not name the foreign key that failed.
+_FOREIGN_KEY = "FOREIGN KEY constraint failed" if ON_SQLITE else "fk_jobs_tenant_id"
 
 
 @pytest.mark.parametrize("column", ["input_file_id", "key_id"])
@@ -347,7 +374,7 @@ def test_a_job_cannot_point_at_another_tenants_row(north: Tenant, south: Tenant,
             if column == "input_file_id"
             else keys.create(conn, south.context, name="k", scopes=["read"])[0].id
         )
-    with guard.unguarded(), pytest.raises(IntegrityError, match="fk_jobs_tenant_id"), begin() as conn:
+    with guard.unguarded(), pytest.raises(IntegrityError, match=_FOREIGN_KEY), begin() as conn:
         conn.execute(
             insert(jobs_table).values(
                 **identity(new_id()), tenant_id=north.id, type="transcription", request={}, **{column: target}
@@ -422,8 +449,22 @@ def north_data(north: Tenant, test_settings) -> dict[str, Any]:
             north.context,
             webhook_deliveries.NewDelivery(endpoint.id, event.id, "job.succeeded", job.id, "{}"),
         )
-        claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60))
+        claimed = webhook_deliveries.claim_due(conn, webhook_deliveries.ClaimLimits(10, 4, 60, 8))
+        pending = files.create_pending(conn, north.context, files.NewPendingFile(id=new_id()))
+        url_fetches.add(conn, north.context, pending.id, "sealed", "media.example.com")
+        fetching = url_fetches.claim_due(conn, 10, 60, 3)
+        credential = vendor_credentials.put(
+            conn,
+            north.context,
+            vendor_credentials.NewCredential(new_id(), "example-cloud", "https://api.example.com/v1", "sealed"),
+        )
+        call_id = new_id()
+        recognize_calls.reserve(conn, north.context, call_id, 1000, 600)
     return {
+        "call": call_id,
+        "credential": credential.id,
+        "pending": pending.id,
+        "fetch_lease": fetching[0].lease_token,
         "endpoint": endpoint.id,
         "delivery": delivery.id,
         "lease": claimed[0].lease_token,
@@ -497,6 +538,7 @@ MATRIX = {
     "deletions.complete": (lambda c, t, d: deletions.complete(c, t, d["receipt"], 0), False),
     "jobs.get": (lambda c, t, d: jobs.get(c, t, d["job"]), None),
     "jobs.list_recent": (lambda c, t, d: jobs.list_recent(c, t), []),
+    "jobs.webhook_endpoints_of": (lambda c, t, d: jobs.webhook_endpoints_of(c, t, [d["job"]]), {}),
     "jobs.delete": (lambda c, t, d: jobs.delete(c, t, d["job"]), False),
     "jobs.retry": (lambda c, t, d: jobs.retry(c, t, d["failed"]), None),
     "jobs.set_stage": (lambda c, t, d: jobs.set_stage(c, t, d["running"], worker_id=helpers.WORKER, stage="x"), False),
@@ -518,6 +560,7 @@ MATRIX = {
     "jobs.scan": (lambda c, t, d: jobs.scan(c, t, jobs.ScanBounds(), 100), []),
     "jobs.reads_file": (lambda c, t, d: jobs.reads_file(c, t, d["file"]), False),
     "jobs.producer": (lambda c, t, d: jobs.producer(c, t, d["file"], d["file"]), None),
+    "jobs.timeline_files": (lambda c, t, d: jobs.timeline_files(c, t, d["transcript"], d["job"]), ()),
     "jobs.cancel": (lambda c, t, d: jobs.cancel(c, t, d["running"]), None),
     "jobs.end_cancelled": (lambda c, t, d: jobs.end_cancelled(c, t, d["running"], worker_id=helpers.WORKER), False),
     "jobs.set_warnings": (lambda c, t, d: jobs.set_warnings(c, t, d["job"], [{"code": "x", "message": "x"}]), None),
@@ -555,6 +598,7 @@ MATRIX = {
     ),
     "job_events.list_for_job": (lambda c, t, d: job_events.list_for_job(c, t, d["job"]), []),
     "transcripts.get": (lambda c, t, d: transcripts.get(c, t, d["transcript"]), None),
+    "transcripts.source_of_edit": (lambda c, t, d: transcripts.source_of_edit(c, t, d["transcript"]), None),
     "transcripts.blob_keys": (lambda c, t, d: transcripts.blob_keys(c, t, [d["transcript"]]), set()),
     "transcripts.expiries": (lambda c, t, d: transcripts.expiries(c, t, [d["transcript"]]), {}),
     "transcripts.is_stored": (
@@ -572,8 +616,19 @@ MATRIX = {
         [],
     ),
     "consumption.open_jobs": (lambda c, t, d: consumption.open_jobs(c, t), consumption.OpenJobs()),
-    "consumption.used_audio_ms": (lambda c, t, d: consumption.used_audio_ms(c, t, "month", recognize=False), 0),
-    "consumption.storage_bytes": (lambda c, t, d: consumption.storage_bytes(c, t), 0),
+    "consumption.used_audio_ms": (lambda c, t, d: consumption.used_audio_ms(c, t, "month"), 0),
+    "consumption.recognized_audio": (
+        lambda c, t, d: consumption.recognized_audio(c, t),
+        consumption.Recognized(0, 0),
+    ),
+    "consumption.recent_pace": (lambda c, t, d: consumption.recent_pace(c, t), None),
+    "recognize_calls.settle": (lambda c, t, d: recognize_calls.settle(c, t, d["call"]), 0),
+    "consumption.storage": (lambda c, t, d: consumption.storage(c, t), consumption.Storage(0, 0)),
+    "recognize_calls.lock": (lambda c, t, d: recognize_calls.lock(c, t, 1), None),
+    "jobs.set_reserved_bytes": (
+        lambda c, t, d: jobs.set_reserved_bytes(c, t, d["running"], worker_id=helpers.WORKER, reserved_bytes=1),
+        False,
+    ),
     "tenants.get_own": (lambda c, t, d: tenants.get_own(c, t).name, "south"),  # ty: ignore[missing-union-attribute]
     "outbox.take": (lambda c, t, d: outbox.take(c, t, d["event"]), None),
     "outbox.mark_dispatched": (lambda c, t, d: outbox.mark_dispatched(c, t, d["event"]), False),
@@ -622,26 +677,64 @@ MATRIX = {
         ),
         False,
     ),
+    "files.mark_fetched": (
+        lambda c, t, d: files.mark_fetched(c, t, d["pending"], files.StoredContent("k/x", 1, "0" * 64)),
+        False,
+    ),
+    "files.mark_failed": (lambda c, t, d: files.mark_failed(c, t, d["pending"]), False),
+    "url_fetches.states": (lambda c, t, d: url_fetches.states(c, t, [d["pending"]]), {}),
+    "url_fetches.close_for_files": (lambda c, t, d: url_fetches.close_for_files(c, t, [d["pending"]]), 0),
+    "url_fetches.lease_state": (
+        lambda c, t, d: url_fetches.lease_state(c, t, d["pending"], d["fetch_lease"]),
+        url_fetches.GONE,
+    ),
+    "vendor_credentials.get_for_vendor": (
+        lambda c, t, d: vendor_credentials.get_for_vendor(c, t, "example-cloud"),
+        None,
+    ),
+    "vendor_credentials.list_own": (lambda c, t, d: vendor_credentials.list_own(c, t), []),
+    "vendor_credentials.delete_own": (lambda c, t, d: vendor_credentials.delete_own(c, t, d["credential"]), None),
+    "vendor_credentials.of_scope": (
+        lambda c, t, d: vendor_credentials.of_scope(c, t, "example-cloud", "tenant", sealed=True),
+        None,
+    ),
+    "vendor_credentials.by_vendor": (lambda c, t, d: vendor_credentials.by_vendor(c, t, own=True), {}),
+    "keys.remote_still_allowed": (lambda c, t, d: keys.remote_still_allowed(c, t, d["key"]), False),
+    "usage.remote_calls": (lambda c, t, d: usage.remote_calls(c, t, d["job"]), []),
+    "audit.clear_addresses": (lambda c, t, d: audit.clear_addresses(c, t), 0),
+    "audit.record_tool_killed": (lambda c, t, d: audit.record_tool_killed(c, t, d["running"], "cpu"), False),
+    "url_fetches.finish": (
+        lambda c, t, d: url_fetches.finish(
+            c, t, d["pending"], lease_token=d["fetch_lease"], outcome=url_fetches.Outcome("timeout", None, None)
+        ),
+        False,
+    ),
 }
 
 # Tenant-scoped functions that only add rows of the caller's own tenant.
 WRITERS = {
     "files.create",
     "files.create_derived",
+    "files.create_pending",
     "jobs.create",
     "job_events.add",
     "transcripts.create",
     "usage.add",
+    "recognize_calls.reserve",
     "outbox.add",
     "outbox.write",
     "keys.create",
+    "keys.adopt",
     "keys.touch_last_used",
     "idempotency.claim",
     "webhook_endpoints.create",
     "webhook_deliveries.add",
+    "webhook_sends.take",
     "deletions.record_jobs",
     "deletions.announce_jobs",
     "deletions.record_purge",
+    "url_fetches.add",
+    "vendor_credentials.put",
 }
 
 
@@ -690,8 +783,10 @@ def test_and_north_still_has_everything(north: Tenant, north_data, south: Tenant
         assert endpoint is not None and endpoint.url == "https://example.com/hook" and endpoint.secret == "v1.k.s"
         assert endpoint.enabled and endpoint.failing_since is None and endpoint.previous_secret is None
         delivery = webhook_deliveries.get(conn, north.context, north_data["delivery"])
-        assert delivery is not None and (delivery.status, delivery.attempts) == ("pending", 0)
+        assert delivery is not None and (delivery.status, delivery.attempts) == ("pending", 1)
         assert outbox.take(conn, north.context, north_data["event"]) is not None
+        credential = vendor_credentials.get_for_vendor(conn, north.context, "example-cloud")
+        assert credential is not None and credential.id == north_data["credential"]
 
 
 def test_touch_last_used_of_another_tenants_key_changes_nothing(north_data, south: Tenant) -> None:

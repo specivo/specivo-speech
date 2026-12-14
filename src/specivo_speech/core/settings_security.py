@@ -4,10 +4,10 @@
   (``speech_api``, ``speech_worker``, ``speech_media``, ``speech_realtime``,
   ``speech_housekeeper``; ``store.roles``). Roles are cluster-wide: two deployments on
   one PostgreSQL server need different prefixes.
-- ``SPEECH_DB_PASSWORD_<ROLE>`` or ``SPEECH_DB_PASSWORD_<ROLE>_FILE`` (a file holding it):
-  the password ``specivo-speech roles grant --create`` gives a role it creates, or a role
-  that exists with ``--rotate``. Read only by that command (the schema owner's); each
-  service gets its own role's password as ``POSTGRES_PASSWORD``.
+- ``SPEECH_DB_PASSWORD_<ROLE>`` or ``SPEECH_DB_PASSWORD_<ROLE>_FILE`` (a file holding it,
+  which wins; ``core.secret_files``): the password ``specivo-speech roles grant --create``
+  gives a role it creates, or a role that exists with ``--rotate``. Read only by that command (the schema owner's); each
+  service gets its own role's password as ``DATABASE_PASSWORD``.
 """
 
 from __future__ import annotations
@@ -17,7 +17,8 @@ from pathlib import Path
 
 from pydantic import Field, SecretStr, field_validator
 
-from specivo_speech.core.settings_base import COMMON_CONFIG, ConfigurationError, SettingsBase
+from specivo_speech.core.secret_files import secret_value
+from specivo_speech.core.settings_base import COMMON_CONFIG, SettingsBase
 
 ROLE_PREFIX_DEFAULT = "speech_"
 # Role names are cluster-wide identifiers: lower case, at most 31 characters of prefix.
@@ -55,16 +56,9 @@ class RoleSettings(SettingsBase):
         return check_prefix(value)
 
     def role_password(self, role: str) -> str | None:
-        """The password given for ``role`` (``api``, ``worker``, ...): the variable, else
-        the file's content without the trailing line break; None when neither is set."""
-        value: SecretStr | None = getattr(self, f"speech_db_password_{role}")
-        if value is not None and value.get_secret_value():
-            return value.get_secret_value()
-        path: Path | None = getattr(self, f"speech_db_password_{role}_file")
-        if path is None:
-            return None
-        try:
-            text = path.read_text().rstrip("\r\n")
-        except OSError as exc:
-            raise ConfigurationError(f"SPEECH_DB_PASSWORD_{role.upper()}_FILE cannot be read: {exc.strerror}") from exc
-        return text or None
+        """The password given for ``role`` (``api``, ``worker``, ...): the file's content,
+        else the variable; None when neither is set. Read when asked, so a process that
+        never asks needs none of the files."""
+        field = f"speech_db_password_{role}"
+        value = secret_value(field.upper(), getattr(self, field), getattr(self, f"{field}_file"))
+        return (value.get_secret_value() or None) if value is not None else None

@@ -6,7 +6,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import text, update
 
 from specivo_speech.core import quotas
 from specivo_speech.core.ids import new_id
@@ -15,15 +15,21 @@ from specivo_speech.queue.config import QueueConfig
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import claiming, jobs, tenants
+from specivo_speech.store.tables import tenants as tenants_table
 from tests import helpers
 from tests.conftest import Tenant, make_tenant
+
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
 
 HOUR = 3600.0
 
 
 def _job(tenant: Tenant, priority: int = 5, pool: str = "inference") -> uuid.UUID:
     with begin() as conn:
-        return jobs.create(conn, tenant.context, jobs.NewJob(id=new_id(), request={}, priority=priority, pool=pool)).id
+        return jobs.create(
+            conn, tenant.context, jobs.NewJob(id=new_id(), request={}, priority=priority, pool=pool, trace_parent=None)
+        ).id
 
 
 def _claim(policy: claiming.ClaimPolicy, pools: tuple[str, ...] = ("inference",)) -> uuid.UUID | None:
@@ -120,9 +126,8 @@ class TestRunningLimit:
 
     def test_a_malformed_quota_counts_as_unset(self, north: Tenant) -> None:
         with guard.unguarded(), begin() as conn:
-            conn.execute(
-                text('UPDATE tenants SET quotas = \'{"max_running_jobs": "lots"}\' WHERE id = :id'), {"id": north.id}
-            )
+            stmt = update(tenants_table).where(tenants_table.c.id == north.id)
+            conn.execute(stmt.values(quotas={"max_running_jobs": "lots"}))
         for _ in range(2):
             _job(north)
         policy = claiming.ClaimPolicy(max_running=1)
@@ -180,6 +185,25 @@ class TestTenantTurns:
         other = _job(south, priority=5, pool="media")
         assert _run_one_at_a_time(3, north, south) == [*urgent, other]
 
+    def test_a_job_aged_past_the_others_goes_first_though_its_tenant_was_just_served(
+        self, north: Tenant, south: Tenant
+    ) -> None:
+        """Ageing decides before turns: effective priority 7 against 5."""
+        first = _job(north, priority=9, pool="media")
+        old = _job(north, priority=5, pool="media")
+        helpers.set_run_after(old, HOUR + 60)  # 5 + 2 = 7
+        other = _job(south, priority=5, pool="media")
+        assert _run_one_at_a_time(3, north, south) == [first, old, other]
+
+    def test_equal_by_ageing_the_tenants_alternate(self, north: Tenant, south: Tenant) -> None:
+        mine = [_job(north, priority=4, pool="media") for _ in range(3)]
+        for job in mine:
+            helpers.set_run_after(job, HOUR + 300)  # 4 + 2 = 6, and waiting the longest
+        theirs = [_job(south, priority=5, pool="media") for _ in range(2)]
+        for job in theirs:
+            helpers.set_run_after(job, 1860)  # 5 + 1 = 6
+        assert _run_one_at_a_time(5, north, south) == [mine[0], theirs[0], mine[1], theirs[1], mine[2]]
+
     def test_turns_are_only_for_the_media_pool(self, north: Tenant, south: Tenant) -> None:
         mine = [_job(north) for _ in range(2)]
         other = _job(south)
@@ -219,6 +243,7 @@ def _run_one_at_a_time(
     return taken
 
 
+@pytest.mark.pg_only
 class TestPlan:
     """With many queued jobs the claim reads ``ix_jobs_claim`` in order and stops at the
     first row that passes, with the tenant filters per row: no sort, no hash join."""

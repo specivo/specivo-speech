@@ -13,7 +13,8 @@ process (``tests/test_media_runner.py``). Rules:
   ``PIPE_IN`` and ``PIPE_OUT`` read standard input and write standard output.
 - **Input guard:** the protocol, container and decoder lists (``formats.InputGuard``)
   go right before ``-i``; a template without exactly one ``-i`` is refused, except the
-  build queries ``-version`` and ``-encoders`` alone (``INFO_QUERIES``), which read no file.
+  build queries ``-version``, ``-encoders`` and ``-muxers`` alone (``INFO_QUERIES``), which
+  read no file.
 - **Flags:** ``-nostdin`` (files), ``-hide_banner``, ``-nostats``, ``-loglevel error``.
 - **Limits:** wall clock (the process group is killed), CPU time (``RLIMIT_CPU``),
   address space (``RLIMIT_AS``, Linux; macOS ignores it), output file size
@@ -68,6 +69,7 @@ from pathlib import Path
 from typing import IO
 
 from specivo_speech.core import metrics, tracing
+from specivo_speech.core.error_text import OwnMessage
 from specivo_speech.media import launcher
 from specivo_speech.media.formats import InputGuard
 
@@ -94,6 +96,22 @@ _STREAM_CHUNK = 64 * 1024
 class Tool(enum.StrEnum):
     FFMPEG = "ffmpeg"
     FFPROBE = "ffprobe"
+
+
+class RunResult(enum.StrEnum):
+    """How a run ended (``speech_media_tool_runs_total{result}``, ``ToolFailed.reason``)."""
+
+    OK = "ok"
+    EXIT = "exit"
+    CRASH = "crash"
+    MEMORY = "memory"
+    CPU = "cpu"
+    TIMEOUT = "timeout"
+    OUTPUT = "output"
+    SIGNAL = "signal"
+    STOPPED = "stopped"
+    SANDBOX = "sandbox"
+    ERROR = "error"
 
 
 class _Slot(enum.Enum):
@@ -136,18 +154,21 @@ class ToolResult:
 # Signals that mean the tool broke on its input (a decoder bug): not worth a retry.
 CRASH_SIGNALS = frozenset({signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE, signal.SIGSYS})
 # Reasons that mean a limit of the deployment stopped the tool (``media_limit_exceeded``).
-LIMIT_REASONS = frozenset({"timeout", "cpu", "output", "memory"})
+LIMIT_REASONS = frozenset({RunResult.TIMEOUT, RunResult.CPU, RunResult.OUTPUT, RunResult.MEMORY})
 _OUT_OF_MEMORY = ("cannot allocate memory", "out of memory", "enomem")
+# ffmpeg writes this when the silence of a gap did not fit in its memory (``media.timeline``).
+# It then goes on and exits with 0, and everything after the gap is too early.
+_SHORT_FILL = b"Failed to compensate for timestamp delta"
 
 
-class ToolFailed(Exception):
+class ToolFailed(OwnMessage):
     """The tool did not finish cleanly. ``reason``: ``exit`` (it refused the input),
     ``crash`` (it died of SIGSEGV, SIGABRT, ... on the input), ``memory`` (its address
     space limit), ``cpu``, ``timeout``, ``output`` (a size limit), or ``signal``
     (killed from outside, e.g. by the kernel's out-of-memory killer: worth another
     attempt)."""
 
-    def __init__(self, reason: str, result: ToolResult) -> None:
+    def __init__(self, reason: RunResult, result: ToolResult) -> None:
         super().__init__(f"{reason} (exit {result.returncode})")
         self.reason = reason
         self.result = result
@@ -157,9 +178,9 @@ class ToolStopped(Exception):
     """The run was stopped from outside (lease lost, cancel, shutdown)."""
 
 
-class SandboxFailed(RuntimeError):
+class SandboxFailed(OwnMessage, RuntimeError):
     """The launcher could not set up the limits or the sandbox: the tool did not run.
-    Not the input's fault."""
+    Not the input's fault. The message is the launcher's own (the tool cannot fake it)."""
 
 
 class UnsafeInvocation(ValueError):
@@ -351,9 +372,9 @@ class _Paths:
 
 
 # The templates that read no file: ffmpeg's own build information (the version for
-# ``doctor``, the encoders a media worker checks at its start). Nothing else runs without
-# an input.
-INFO_QUERIES: frozenset[tuple[str, ...]] = frozenset({("-version",), ("-encoders",)})
+# ``doctor``, the encoders and muxers a media worker checks at its start). Nothing else runs
+# without an input.
+INFO_QUERIES: frozenset[tuple[str, ...]] = frozenset({("-version",), ("-encoders",), ("-muxers",)})
 
 
 def _fill(args: Sequence[Arg], paths: _Paths, guard: InputGuard) -> list[str]:
@@ -428,6 +449,8 @@ class ToolIO:
     input_path: Path | None = None
     output_path: Path | None = None
     stdin: bytes | None = None
+    # Given what the tool writes to standard output, as it arrives; the result then holds none.
+    stdout: Callable[[bytes], None] | None = None
 
 
 def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None = None) -> ToolResult:
@@ -448,26 +471,33 @@ def run_media_tool(call: ToolCall, io: ToolIO, stop: Callable[[], bool] | None =
     argv = [_executable(call.program), *_common_flags(call.program, call.args), *_fill(call.args, paths, call.guard)]
     command = _Command(argv, base, _grants(call.args, paths, rereads=call.rereads_output))
     operation = str(call.program)
-    started, result = time.monotonic(), "ok"
+    started, result = time.monotonic(), str(RunResult.OK)
     with tracing.span("media.tool", media_operation=operation) as span:
         try:
-            return _Run(command, call.limits, io.stdin, stop or (lambda: False)).run()
+            return _Run(command, call.limits, io, stop or (lambda: False)).run()
         except ToolFailed as exc:
-            result = exc.reason
+            result = str(exc.reason)
             raise
         except ToolStopped:
-            result = "stopped"
+            result = str(RunResult.STOPPED)
             raise
         except SandboxFailed:
-            result = "sandbox"
+            result = str(RunResult.SANDBOX)
             raise
         except BaseException:
-            result = "error"
+            result = str(RunResult.ERROR)
             raise
         finally:
-            span.set("media.result", result)
+            span.set("media.result", str(result))
             metrics.MEDIA_TOOL_RUNS.labels(operation, metrics.label(result)).inc()
             metrics.MEDIA_TOOL_SECONDS.labels(operation, metrics.label(result)).observe(time.monotonic() - started)
+
+
+def prime_metrics() -> None:
+    """``speech_media_tool_runs_total`` of every tool and result at 0, and the time of the
+    runs that succeed (``speech_media_tool_seconds``), for a process that runs the tools."""
+    metrics.prime(metrics.MEDIA_TOOL_RUNS, [(tool, result) for tool in Tool for result in RunResult])
+    metrics.prime(metrics.MEDIA_TOOL_SECONDS, [(tool, RunResult.OK) for tool in Tool])
 
 
 def _grants(args: Sequence[Arg], paths: _Paths, *, rereads: bool = False) -> list[list[str]]:
@@ -525,14 +555,15 @@ class _Command:
 class _Run:
     """One process: its pipes, its watch loop and its result."""
 
-    def __init__(self, command: _Command, limits: ToolLimits, stdin: bytes | None, stop: Callable[[], bool]) -> None:
+    def __init__(self, command: _Command, limits: ToolLimits, io: ToolIO, stop: Callable[[], bool]) -> None:
         self.argv, self.workdir, self.grants = command.argv, command.workdir, command.grants
-        self.limits, self.stdin, self.stop = limits, stdin, stop
+        self.limits, self.stdin, self.sink, self.stop = limits, io.stdin, io.stdout, stop
         # The launcher's failure line carries it: a tool cannot fake one.
         self.token = secrets.token_hex(8)
         self.stdout = bytearray()
         self.stderr = bytearray()
         self.output_exceeded = threading.Event()
+        self.short_fill = False
         self.cpu_secs = 0.0
 
     def _launcher(self) -> list[str]:
@@ -581,7 +612,7 @@ class _Run:
             for thread in threads:
                 thread.join(5)
         if reason is None and self.output_exceeded.is_set():
-            reason = "output"  # it exited on the closed pipe before the watch saw the flag
+            reason = RunResult.OUTPUT  # it exited on the closed pipe before the watch saw the flag
         result = ToolResult(
             returncode=proc.returncode,
             stdout=bytes(self.stdout),
@@ -625,26 +656,30 @@ class _Run:
         self.cpu_secs = usage.ru_utime + usage.ru_stime
         return True
 
-    def _watch(self, proc: subprocess.Popen, started: float) -> str | None:
+    def _watch(self, proc: subprocess.Popen, started: float) -> RunResult | None:
         """Wait for the exit; the reason it is to be killed, or None once it exited."""
         deadline = started + self.limits.wall_secs
         waits = _waits()
         while not self._reap(proc, block=False):
             if self.stop():
-                return "stopped"
+                return RunResult.STOPPED
             if self.output_exceeded.is_set():
-                return "output"
+                return RunResult.OUTPUT
+            if self.short_fill:
+                return RunResult.MEMORY
             if time.monotonic() > deadline:
-                return "timeout"
+                return RunResult.TIMEOUT
             time.sleep(next(waits))
         return None
 
-    def _judge(self, killed: str | None, result: ToolResult) -> ToolResult:
-        if killed == "stopped":
+    def _judge(self, killed: RunResult | None, result: ToolResult) -> ToolResult:
+        if killed == RunResult.STOPPED:
             raise ToolStopped()
         if killed is not None:
             raise ToolFailed(killed, result)
         code = result.returncode
+        if code == 0 and self.short_fill:
+            raise ToolFailed(RunResult.MEMORY, result)
         if code == 0:
             return result
         marker = f"{launcher.MARKER}{self.token} "
@@ -652,29 +687,29 @@ class _Run:
             raise SandboxFailed(f"{launcher.MARKER} {result.stderr[len(marker) :].strip()[:300]}")
         raise ToolFailed(self._reason(code, result), result)
 
-    def _reason(self, code: int, result: ToolResult) -> str:
+    def _reason(self, code: int, result: ToolResult) -> RunResult:
         """Why a tool that exited on its own failed. A crash signal comes first: the
         tool's own words (an out-of-memory message) never hide one."""
         over_cpu = result.cpu_secs >= self.limits.cpu_secs - 0.05
         sig = -code if code < 0 else 0
         if sig in CRASH_SIGNALS:
-            return "crash"
+            return RunResult.CRASH
         if any(text in result.stderr.lower() for text in _OUT_OF_MEMORY):
-            return "memory"
+            return RunResult.MEMORY
         if code > 0:
             return self._exit_reason(code, result, over_cpu=over_cpu)
         if sig == signal.SIGXCPU or (sig == signal.SIGKILL and over_cpu):
-            return "cpu"  # the soft limit, or the hard limit one second later
+            return RunResult.CPU  # the soft limit, or the hard limit one second later
         if sig == signal.SIGXFSZ:
-            return "output"
-        return "signal"
+            return RunResult.OUTPUT
+        return RunResult.SIGNAL
 
     @staticmethod
-    def _exit_reason(code: int, result: ToolResult, *, over_cpu: bool) -> str:
+    def _exit_reason(code: int, result: ToolResult, *, over_cpu: bool) -> RunResult:
         if "file too large" in result.stderr.lower():
-            return "output"  # EFBIG: RLIMIT_FSIZE with SIGXFSZ ignored (LC_ALL=C: the text is fixed)
+            return RunResult.OUTPUT  # EFBIG: RLIMIT_FSIZE with SIGXFSZ ignored (LC_ALL=C: the text is fixed)
         # ffmpeg catches SIGXCPU and exits 255.
-        return "cpu" if code == 255 and over_cpu else "exit"
+        return RunResult.CPU if code == 255 and over_cpu else RunResult.EXIT
 
     def _pumps(self, proc: subprocess.Popen) -> list[threading.Thread]:
         assert proc.stdout is not None and proc.stderr is not None
@@ -690,16 +725,25 @@ class _Run:
         return threads
 
     def _read_stdout(self, stream: IO[bytes]) -> None:
+        read = 0
         with stream:
             while chunk := stream.read(_STREAM_CHUNK):
-                if len(self.stdout) + len(chunk) > self.limits.output_bytes:
+                read += len(chunk)
+                if read > self.limits.output_bytes:
                     self.output_exceeded.set()
                     return
-                self.stdout += chunk
+                if self.sink is None:
+                    self.stdout += chunk
+                else:
+                    self.sink(chunk)
 
     def _read_stderr(self, stream: IO[bytes]) -> None:
+        before = b""
         with stream:
             while chunk := stream.read(_STREAM_CHUNK):
+                # In all of it, also past what is kept.
+                self.short_fill = self.short_fill or _SHORT_FILL in before + chunk
+                before = chunk[-len(_SHORT_FILL) :]
                 room = self.limits.stderr_bytes - len(self.stderr)
                 if room > 0:
                     self.stderr += chunk[:room]  # the rest is read and dropped

@@ -61,7 +61,13 @@ In compose, prefix the commands with `docker compose run --rm models` instead of
   no token.
 - **Licences.** Models whose weights are non-commercial (`CC-BY-NC*`) or have no clear licence
   install only with `--accept-licence MODEL_ID`, once you have checked that the licence allows
-  your use. `models list` shows each model's licence and class.
+  your use. `models list` shows each model's licence and class. Since 0.3.0 a model whose
+  weights state no licence we could verify is also marked `status: experimental`, which
+  `GET /v1/models` shows; it still installs only with `--accept-licence`, and routing treats it
+  as before. Today that is four aligners: `wav2vec2-xls-r-300m-ftspeech-da`,
+  `wav2vec2-xls-r-300m-hebrew`, `wav2vec2-large-xlsr-hindi` and `wav2vec2-xls-r-parlaspeech-hr`.
+  The Galician aligner (`wav2vec2-large-xlsr-galician`) is recorded as Apache-2.0 since 0.3.0
+  and needs no `--accept-licence`. Where each licence comes from is in `MODELS.md`.
 - An install is checked file by file against the pinned sha256, moved into place in one step,
   and recorded in `MODELS_DIR/<id>/installed.json`. `--force` installs again.
 - `HF_ENDPOINT` points `models install` at a mirror of the model hub with the same URL layout. It
@@ -105,9 +111,11 @@ pinned files changed, needs the flag again.
 | Diarization | For speakers | `pyannote-community-1` |
 | Realtime | The models of `REALTIME_MODELS` (capability `recognize`) | `gigaam-v4-ctc` (the default), `whisper-base`, `whisper-small` |
 
-Install the same models on every inference worker. Any inference worker may take any job, so
-the API routes only to models that **every** live inference worker can load, and logs a warning
-naming the ones that are missing somewhere. Workers register what they can load on their
+Install the same models on every inference worker of a pool. Any of them may take any job of the pool,
+so the API routes only to models that **every** live worker of the pool can load, and logs a warning
+naming the ones that are missing somewhere. By default there is one pool, `inference`; workers with
+different models (a GPU machine next to a CPU server) get
+[a pool each](gpu-machine.md#a-pool-of-its-own). Workers register what they can load on their
 heartbeat; `GET /v1/capabilities` and `GET /v1/admin/status` show it.
 
 ## Choosing models: routing rules
@@ -201,7 +209,8 @@ deployment that alternates between models does not load and unload one on every 
   before the ones it does, then the one least recently used, weighted by how long it took to load
   (a slow model stays longer).
 - **Models that can never fit** (larger than the budget left beside the warm models) are not
-  registered as loadable, so the planner does not route to them on that worker. A load that
+  registered as loadable, so the planner does not route to them on that worker, and the worker
+  logs a warning ([below](#an-installed-model-is-not-offered)). A load that
   could not fit even with every other model unloaded unloads nothing.
 - **Aligners.** At most `ALIGNERS_KEPT` (2) aligners stay loaded, one per language. When a job's
   language is known, its aligner loads before the alignment stage is timed; if that load fails,
@@ -218,6 +227,31 @@ deployment that alternates between models does not load and unload one on every 
 A worker also prefers jobs whose models it has loaded: see
 [the queue](../architecture/queue.md#claim) (`CLAIM_AFFINITY_MAX_SKIP_SECS`).
 
+### An installed model is not offered
+
+A request answers `422 unsupported_language` ("No installed model covers this language") or
+`model_unavailable`, and `models list` shows the model as installed. The usual cause is its size: an
+inference worker leaves out a model that needs more than its memory budget, and to the API such a
+model is not installed. Look in two places:
+
+- the worker's log: one warning for each model it leaves out, at start or at the first heartbeat
+  after the model was installed, such as `whisper-base is installed but does not fit this worker's
+  memory budget`, with what the model needs, the budget and the settings that change them;
+- `specivo-speech doctor --process daemon`, the check `model_budget`, which says the same.
+
+Then change one of these:
+
+| Setting | When |
+|---|---|
+| `WHISPER_BATCH_SIZE` | A Whisper model. Its decode memory follows the batch (default 16): on a CPU set `4`, which costs no speed |
+| `GIGAAM_BATCH_SIZE` | A GigaAM model, with a batch above 4 |
+| `WORKER_MEMORY_BUDGET_MB` | The CPU or Apple MPS. `0` is 75 % of the container's memory limit or of the machine's memory: raise the limit, or set the budget yourself |
+| `WORKER_GPU_MEMORY_BUDGET_MB` | A CUDA card. `0` is 90 % of it |
+| `WARM_MODELS` | The warning says that warm models hold a part of the budget, or need memory kept free to decode |
+
+When neither place names the model, some live worker of the pool does not have it: install the same
+models on every worker ([Models the API routes to](../architecture/model-routing.md#installed-and-available)).
+
 ### The catalogue's memory figures
 
 The CPU figures are measured, by model class, on an arm64 CPU (int8 CTranslate2 for Whisper,
@@ -228,7 +262,7 @@ system, so its resident memory between jobs is lower. An overlay that corrects t
 `measured_as` the overlay writes itself must name a model measured on that device. Each device of a model in
 `GET /v1/capabilities` says where its figures come from: `measured` true for the model that was
 measured, `measured_as` (added in 0.3.0) naming that model for the others of its class, neither
-for an estimate. The CUDA figures are estimates. In MB, loaded plus decode (Whisper's decode is for a batch of 16):
+for an estimate. In MB on a CPU, loaded plus decode (Whisper's decode is for a batch of 16):
 
 | Model class | Entries | Loaded | Decode |
 |---|---|---|---|
@@ -256,6 +290,31 @@ uses up the figure's margin at an hour. For longer recordings with speakers, add
 budget. A recogniser's decode
 figure includes the voice activity pass before it. How to measure a model of your own:
 [Measuring a model's memory](../development/measuring-model-memory.md).
+
+On a CUDA card the figures are measured on an NVIDIA H100 with float16 and a Whisper batch of 16,
+with the same margin:
+
+| Model class | Loaded | Decode |
+|---|---|---|
+| `whisper-base` | 950 | 750 |
+| `whisper-small` | 1450 | 2550 |
+| `whisper-medium` | 2850 | 4300 |
+| `whisper-large-v3-turbo` | 3050 | 3800 |
+| `whisper-large-v3` | 4850 | 7350 |
+| `whisper-th-large-v3-combined` | 4850 | 7350 |
+| `pyannote-community-1` | 2450 | 0 |
+| base wav2vec2 aligner | 1150 | 0 |
+| large and XLS-R 300M aligners | 2150 | 0 |
+
+Whisper's decode memory also depends on the language: Thai needs more tokens than English for the
+same speech, and large-v3 took about 1.8 GB more for it. The figures of large-v3 and the Thai model
+are for Thai; the others were measured on English and carry a calculated allowance.
+
+The aligners and pyannote keep their working memory on the card until they are unloaded, so it
+counts as loaded. Their figures leave out the CUDA context, which a Whisper model on the same card
+already counts: add about 0.5 GB when none shares it. GigaAM (2000), the voice activity model (50) and the 1B aligners (5000) are
+estimates on CUDA. [The GPU machine](gpu-machine.md#memory-on-the-gpu-machine) says what fits which
+card.
 
 A job whose language is detected may need several recognisers (each detected language is routed
 to its own, for example Thai to `whisper-th-large-v3-combined` when it is installed). They load

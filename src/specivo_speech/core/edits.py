@@ -34,15 +34,21 @@ refused (``range_too_short``).
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
-from specivo_speech.core import conversions
+from specivo_speech.core import conversions, output_formats
 from specivo_speech.core.conversions import Channels, Container, Preset
+from specivo_speech.core.output_formats import CUSTOM, CustomFormat
 
 MAX_OPERATIONS = 1000
+# The largest transcript (its JSON size) an edit re-times (added in 0.4.0). The worker holds about
+# 25 times its size for a moment, which must fit the media container's memory limit. A day of
+# speech with word times is about 18 MB.
+MAX_RETIME_BYTES = 32 * 1024 * 1024
 MAX_PAD_MS = 2000
 MAX_FADE_MS = 500
 DEFAULT_FADE_MS = 20
@@ -64,11 +70,12 @@ BEEP_MIN_TONE_SHARE = 0.9
 BEEP_LEVEL_TOLERANCE_DB = 3.0
 # A cut output's length: the source's minus the cuts, within this.
 CUT_TOLERANCE_MS = 50
-# The edge of a range left out of the measurement, by output codec: how far a lossy
-# codec spreads the audio next to the range into it (measured on white noise at -1
-# dBFS next to the range: Opus in VoIP mode decays below -84 dBFS within 50 ms, AAC-LC
-# within 5 ms; FLAC is exact).
-GUARD_MS = {"opus": 60, "aac": 20, "flac": 0}
+# The edge of a range left out of the measurement, by output codec: how far a lossy codec spreads
+# the audio next to the range into it. Only the measurement leaves it out: the range itself is
+# silenced to its first and last sample. Opus in VoIP mode decays below -80 dBFS within 60 ms, AAC
+# reaches two frames far (``output_formats.aac_guard_ms``), FLAC is exact. These are the
+# presets'; a custom format has its own (``output_formats.CustomFormat.guard_ms``).
+GUARD_MS = {"opus": 60, "aac": output_formats.aac_guard_ms(44_100), "flac": 0}
 # The shortest window a lossy output is measured over.
 MIN_MEASURED_MS = 10
 
@@ -81,6 +88,7 @@ class Action(StrEnum):
 
 SAME = "same"
 OUTPUT_PRESETS = (SAME, *(p.value for p in Preset))
+PRESET_MESSAGE = f"One of {', '.join(OUTPUT_PRESETS)}; or a `format` instead of a preset."
 
 
 @dataclass(frozen=True, order=True)
@@ -131,12 +139,21 @@ class Beep:
 
 @dataclass(frozen=True)
 class Output:
-    """The output's format as asked: a preset, or ``same`` (resolved against the source
-    by ``resolve``)."""
+    """The output's format as asked: a preset, ``same`` (resolved against the source by
+    ``resolve``), or ``custom`` with its ``format`` (added in 0.4.0)."""
 
     preset: str = SAME
     container: Container | None = None
     channels: Channels | None = None  # None: ``keep``, except ``mono`` for recognition
+    format: CustomFormat | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        # A worker of an older release does not know ``custom`` and refuses the job.
+        return ({"format": self.format.to_json()} if self.format is not None else {}) | {
+            "preset": self.preset,
+            "container": str(self.container) if self.container else None,
+            "channels": str(self.channels) if self.channels else None,
+        }
 
 
 @dataclass(frozen=True)
@@ -151,19 +168,19 @@ class EditOptions:
     stream: int = 0
     delete_source: bool = False
     segments: tuple[SegmentRef, ...] = ()  # operations by transcript segment (added in 0.3.0)
+    # The transcript on the source's timeline to carry onto the output's (added in 0.4.0).
+    retime_transcript_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        found = {"segments": [ref.to_json() for ref in self.segments]} if self.segments else {}
+        found: dict[str, Any] = {"segments": [ref.to_json() for ref in self.segments]} if self.segments else {}
+        if self.retime_transcript_id is not None:
+            found["retime_transcript_id"] = self.retime_transcript_id
         return found | {
             "operations": [r.to_json() for r in self.ranges],
             "pad_ms": self.pad_ms,
             "fade_ms": self.fade_ms,
             "beep": {"frequency_hz": self.beep.frequency_hz, "level_db": self.beep.level_db},
-            "output": {
-                "preset": self.output.preset,
-                "container": str(self.output.container) if self.output.container else None,
-                "channels": str(self.output.channels) if self.output.channels else None,
-            },
+            "output": self.output.to_json(),
             "stream": self.stream,
             "delete_source": self.delete_source,
         }
@@ -259,26 +276,44 @@ def _stored_segments(given: object, problems: Problems) -> tuple[SegmentRef, ...
     return tuple(r for r in found if isinstance(r, SegmentRef))
 
 
+def _transcript_id(given: object, problems: Problems) -> str | None:
+    if given is None:
+        return None
+    try:
+        return str(uuid.UUID(str(given)))
+    except ValueError:
+        problems.append(("retime_transcript_id", "A transcript's id."))
+        return None
+
+
 def _output(given: object, problems: Problems) -> Output:
-    """``"same"``, a preset name, or ``{"preset", "container", "channels"}``."""
+    """``"same"``, a preset name, ``{"preset", "container", "channels"}`` or
+    ``{"format", "channels"}``."""
     if given is None or isinstance(given, str):
         given = {"preset": given or SAME}
     if not isinstance(given, Mapping):
         problems.append(("output", "A preset name or an object with `preset`."))
         return Output()
-    preset = str(given.get("preset") or SAME)
-    if preset not in OUTPUT_PRESETS:
-        problems.append(("output.preset", f"One of {', '.join(OUTPUT_PRESETS)}."))
-        preset = SAME
+    preset, fmt = _preset_or_format(given, problems)
     container = _choice(Container, given.get("container"), "output.container", problems)
     channels = _choice(Channels, given.get("channels"), "output.channels", problems)
     if container is not None and preset != Preset.PLAYBACK:
-        problems.append(("output.container", "Only the `playback` preset has a choice of container."))
-    if channels == Channels.SPLIT:
-        problems.append(("output.channels", "An edit writes one output: `mono` or `keep`."))
+        problems.append(("output.container", conversions.CONTAINER_MESSAGE))
     if channels == Channels.KEEP and preset == Preset.RECOGNITION:
-        problems.append(("output.channels", "Recognition audio is mono."))
-    return Output(preset=preset, container=container, channels=channels)
+        problems.append(("output.channels", "Recognition audio is mono: `mono` or `split`."))
+    return Output(preset=preset, container=container, channels=channels, format=fmt)
+
+
+def _preset_or_format(given: Mapping[str, Any], problems: Problems) -> tuple[str, CustomFormat | None]:
+    if given.get("format") is not None:
+        if given.get("preset") not in (None, CUSTOM):
+            problems.append(("output.format", conversions.ONE_OF_THE_TWO))
+        return CUSTOM, output_formats.parse(given["format"], "output.format", problems)
+    preset = str(given.get("preset") or SAME)
+    if preset not in OUTPUT_PRESETS:
+        problems.append(("output.preset", PRESET_MESSAGE))
+        preset = SAME
+    return preset, None
 
 
 def parse(given: Mapping[str, Any]) -> EditOptions:
@@ -307,6 +342,7 @@ def parse(given: Mapping[str, Any]) -> EditOptions:
         stream=_int(given.get("stream", 0), "stream", (0, conversions.MAX_STREAM_INDEX), problems),
         delete_source=given.get("delete_source") is True,
         segments=segments,
+        retime_transcript_id=_transcript_id(given.get("retime_transcript_id"), problems),
     )
     if problems:
         raise InvalidEdit(problems)
@@ -430,10 +466,12 @@ def total_cut_ms(ranges: Iterable[Range]) -> int:
 
 
 def resolve(output: Output, codec: str | None, container: str | None) -> conversions.Options:
-    """The preset an edit writes: the one asked for, or for ``same`` the one that keeps
-    the source's codec: Opus → ``playback`` (WebM from Matroska or WebM, else Ogg), AAC →
+    """What an edit writes: the preset or the format asked for, or for ``same`` the preset that
+    keeps the source's codec: Opus → ``playback`` (WebM from Matroska or WebM, else Ogg), AAC →
     ``playback-aac``, anything else → ``archive`` (lossless FLAC). Channels ``keep``
     unless asked otherwise (recognition audio is mono)."""
+    if output.format is not None:
+        return conversions.Options(preset=None, format=output.format, channels=output.channels or Channels.KEEP)
     preset_container = output.container
     if output.preset != SAME:
         preset = Preset(output.preset)
@@ -451,9 +489,25 @@ def resolve(output: Output, codec: str | None, container: str | None) -> convers
     return conversions.Options(preset=preset, container=preset_container, channels=output.channels or default)
 
 
-def output_codec(preset: Preset) -> str:
-    """The codec a preset writes, as a probe names it."""
-    return {Preset.PLAYBACK: "opus", Preset.PLAYBACK_AAC: "aac"}.get(preset, "flac")
+def output_codec(chosen: conversions.Options) -> str:
+    """The codec of what ``resolve`` answered, as a probe names it."""
+    if chosen.format is not None:
+        return str(chosen.format.codec)
+    return {Preset.PLAYBACK: "opus", Preset.PLAYBACK_AAC: "aac"}.get(chosen.preset or Preset.ARCHIVE, "flac")
+
+
+def guard_ms(chosen: conversions.Options) -> int:
+    """The edge of a range left out of the measurement in what ``resolve`` answered."""
+    return chosen.format.guard_ms if chosen.format is not None else GUARD_MS[output_codec(chosen)]
+
+
+def retimed_files(result: Mapping[str, Any] | None, transcript_id: uuid.UUID | str) -> tuple[uuid.UUID, ...]:
+    """The outputs of the edit with this ``result`` when it made the transcript
+    ``transcript_id``, else none. They share one timeline, the transcript's; its
+    ``source.timeline.file_id`` names the first."""
+    if result is None or result.get("retimed_transcript_id") != str(transcript_id):
+        return ()
+    return tuple(uuid.UUID(str(output)) for output in result.get("output_file_ids") or ())
 
 
 def tone_fade_ms(r: Range, fade_ms: int) -> int:
@@ -468,11 +522,12 @@ def measured_window(r: Range, guard_ms: int, fade_ms: int) -> tuple[int, int]:
     return r.start_ms + edge, r.end_ms - edge
 
 
-def too_short(ranges: Iterable[Range], codec: str, fade_ms: int) -> Problems:
+def too_short(ranges: Iterable[Range], codec: str, fade_ms: int, guard: int | None = None) -> Problems:
     """``silence`` and ``beep`` ranges that cannot be verified in an output of ``codec``:
     their measured window is shorter than ``MIN_MEASURED_MS`` (1 ms for a lossless
-    output)."""
-    guard = GUARD_MS.get(codec, max(GUARD_MS.values()))
+    output). ``guard``: the format's (``guard_ms``), by default the codec's in a preset."""
+    if guard is None:
+        guard = GUARD_MS.get(codec, max(GUARD_MS.values()))
     least = MIN_MEASURED_MS if guard else 1
     problems: Problems = []
     for r in ranges:

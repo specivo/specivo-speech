@@ -9,10 +9,13 @@ for every other setting that stops a start.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated, Any
 
 from pydantic import BeforeValidator, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
+
+from specivo_speech.core.error_text import OwnMessage
 
 # The configuration of every settings class: .env read, unknown variables ignored, an
 # empty variable counts as unset.
@@ -39,7 +42,18 @@ EnvFlag = Annotated[bool, BeforeValidator(_env_flag)]
 _INVALID = "invalid settings (environment or .env):"
 
 
-class ConfigurationError(RuntimeError):
+# The .env every settings class reads instead of the one in the working directory (None: that one).
+_env_file: Path | None = None
+
+
+def read_env_file(path: Path | None) -> None:
+    """From now on read ``path`` (it need not exist) as the ``.env`` of this process: the local
+    profile's is in its data directory, whatever directory it is started in."""
+    global _env_file
+    _env_file = path
+
+
+class ConfigurationError(OwnMessage, RuntimeError):
     """A setting makes it unsafe or impossible to start the process."""
 
 
@@ -47,6 +61,8 @@ class SettingsBase(BaseSettings):
     """Base of every settings class: an invalid value is a ``ConfigurationError``."""
 
     def __init__(self, /, **values: Any) -> None:
+        if _env_file is not None:
+            values.setdefault("_env_file", _env_file)
         try:
             super().__init__(**values)
         except ValidationError as exc:

@@ -4,14 +4,16 @@
     specivo-speech daemon
     specivo-speech housekeeper
     specivo-speech realtime [PROXY FLAGS]
+    specivo-speech local [--data-dir DIR] [--port PORT] | --rotate-key
     specivo-speech migrate [--status | --to REV]
     specivo-speech tenants create NAME
     specivo-speech keys create --tenant NAME --name LABEL --scopes recognize
     specivo-speech models list | install MODEL_ID... | verify [MODEL_ID...]
+    specivo-speech remote credentials add|list|remove | tenant NAME | key PREFIX on|off | show NAME
     specivo-speech retention backfill [--dry-run]
     specivo-speech audit list [--tenant ID] [--action A] [--limit N] | retention [DAYS]
     specivo-speech roles list | sql | grant [--create] [--rotate]
-    specivo-speech doctor [--process P] [--json] [--strict]
+    specivo-speech doctor [--process P] [--data-dir DIR] [--json] [--strict]
 
 Every subcommand has its own argument parser: ``--help`` prints its usage and exits
 before any process starts or any database connection is made, and an unknown argument
@@ -31,7 +33,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from specivo_speech.core.settings import ProxySettings
+    from specivo_speech.core.settings import Settings
 
 USAGE = """usage: specivo-speech COMMAND [ARGS...]
 
@@ -40,10 +42,12 @@ commands:
   daemon        run the batch transcription daemon
   housekeeper   run the housekeeper (webhook delivery, retention and blob sweeps, purges)
   realtime      run the realtime recognize worker
+  local         run the whole service in one process for this computer alone (SQLite)
   migrate       apply database schema migrations (--status shows the revision)
   tenants       manage tenants
   keys          manage the API keys of tenants
   models        list, install and verify models in the models directory (MODELS_DIR)
+  remote        remote engines: vendor credentials, tenant and key policy
   retention     date rows stored before 0.2.0 (backfill; --dry-run first)
   audit         read the audit log, set how long it is kept
   roles         the database roles of the processes (grant, list, sql)
@@ -113,13 +117,16 @@ def realtime_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def api_options(args: argparse.Namespace, settings: ProxySettings) -> dict[str, Any]:
+def api_options(args: argparse.Namespace, settings: Settings) -> dict[str, Any]:
     """``uvicorn.run`` keyword arguments of the API: the flags given, else the settings."""
+    from specivo_speech.core.server_logs import uvicorn_log_config
+
     return {
         "host": args.host,
         "port": args.port,
         "reload": args.reload,
         "access_log": args.access_log,
+        "log_config": uvicorn_log_config(settings, reload=args.reload),
         **settings.uvicorn_proxy_options(**proxy_overrides(args)),
     }
 
@@ -128,33 +135,15 @@ def _api(argv: Sequence[str]) -> int:
     args = api_parser().parse_args(list(argv))
     import uvicorn
 
-    from specivo_speech.core import logs
+    from specivo_speech.core import logs, spool
     from specivo_speech.core.settings import get_settings
 
     settings = get_settings()
     logs.configure("api", settings)  # the rest of it (metrics, tracing) with the app
     settings.require_database_password()
-    if args.access_log:
-        install_access_log_filter()
+    spool.use_directory(settings.upload_spool_dir)
     uvicorn.run("specivo_speech.api.main:app", **api_options(args, settings))
     return 0
-
-
-class _NoQueryString:
-    """A filter of uvicorn's access log: the path without its query string (list filters
-    such as ``client_ref`` are the client's data)."""
-
-    def filter(self, record: Any) -> bool:
-        args = record.args
-        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
-            record.args = (*args[:2], args[2].split("?", 1)[0], *args[3:])
-        return True
-
-
-def install_access_log_filter() -> None:
-    import logging
-
-    logging.getLogger("uvicorn.access").addFilter(_NoQueryString())
 
 
 def _daemon(argv: Sequence[str]) -> int:
@@ -183,6 +172,12 @@ def _realtime(argv: Sequence[str]) -> int:
     return 0
 
 
+def _local(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.local import main
+
+    return main(list(argv))
+
+
 def _migrate(argv: Sequence[str]) -> int:
     from specivo_speech.cli.migrate import main
 
@@ -203,6 +198,12 @@ def _keys(argv: Sequence[str]) -> int:
 
 def _models(argv: Sequence[str]) -> int:
     from specivo_speech.cli.models import main
+
+    return main(list(argv))
+
+
+def _remote(argv: Sequence[str]) -> int:
+    from specivo_speech.cli.remote import main
 
     return main(list(argv))
 
@@ -236,15 +237,43 @@ COMMANDS: dict[str, Callable[[Sequence[str]], int]] = {
     "daemon": _daemon,
     "housekeeper": _housekeeper,
     "realtime": _realtime,
+    "local": _local,
     "migrate": _migrate,
     "tenants": _tenants,
     "keys": _keys,
     "models": _models,
+    "remote": _remote,
     "retention": _retention,
     "audit": _audit,
     "roles": _roles,
     "doctor": _doctor,
 }
+
+
+# The commands an operator runs as the schema owner (``retention`` also works as the housekeeper).
+OWNER_COMMANDS = frozenset({"migrate", "tenants", "keys", "remote", "retention", "audit", "roles"})
+
+
+# What the owner itself may lack for them.
+OWNER_NEEDS = {
+    "migrate": "The owner needs CREATE on the database and its schema.",
+    "roles": "The owner needs CREATEROLE for `roles grant --create` and `--rotate`.",
+}
+
+
+def _owner_hint(command: str, error: Exception) -> str | None:
+    """One line for an owner's command whose role lacks a right; None for any other error."""
+    from specivo_speech.store.errors import missing_privilege
+
+    denied = missing_privilege(error) if command in OWNER_COMMANDS else None
+    if denied is None:
+        return None
+    needs = f" {OWNER_NEEDS[command]}" if command in OWNER_NEEDS else ""
+    return (
+        f"specivo-speech {command}: {denied}. This command runs as the schema owner: in the compose examples in the "
+        "service that migrates the database (`migrate`; `speech-migrate` in cpu-server), for example "
+        f"`docker compose run --rm --no-deps migrate specivo-speech {command} ...`.{needs}"
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -263,6 +292,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ConfigurationError as exc:
         print(f"specivo-speech: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        hint = _owner_hint(args[0], exc)
+        if hint is None:
+            raise
+        print(hint, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

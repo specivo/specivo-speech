@@ -5,10 +5,11 @@ from __future__ import annotations
 import uuid
 from typing import Any, Literal
 
-from sqlalchemy import Connection, Executable, Select
+from sqlalchemy import ColumnElement, Connection, Executable, Select, exists, literal_column
 
 from specivo_speech.core.ids import id_time
 from specivo_speech.store.rows import from_row
+from specivo_speech.store.tables import jobs, tenants
 
 
 def identity(row_id: uuid.UUID) -> dict[str, Any]:
@@ -45,6 +46,35 @@ def locked(stmt: Select, lock: RowLock) -> Select:
     return stmt.with_for_update(read=lock == "share")
 
 
+def upsert_insert(conn: Connection) -> Any:
+    """The dialect's INSERT construct, which has ``on_conflict_do_update``."""
+    if conn.dialect.name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert
+    else:
+        from sqlalchemy.dialects.postgresql import insert
+    return insert
+
+
 def changed(result: Any) -> bool:
     """True when a single-row UPDATE or DELETE matched its row."""
     return result.rowcount == 1
+
+
+def _tenant_is(tenant_id: ColumnElement[uuid.UUID], status: str) -> ColumnElement[bool]:
+    found = exists().where(tenants.c.id == tenant_id, tenants.c.status == literal_column(f"'{status}'"))
+    return found.correlate_except(tenants)
+
+
+def tenant_active(tenant_id: ColumnElement[uuid.UUID]) -> ColumnElement[bool]:
+    """The tenant in this column is active (a primary-key probe per row)."""
+    return _tenant_is(tenant_id, "active")
+
+
+def tenant_suspended(tenant_id: ColumnElement[uuid.UUID]) -> ColumnElement[bool]:
+    """The tenant in this column is suspended."""
+    return _tenant_is(tenant_id, "suspended")
+
+
+def of_active_tenant() -> ColumnElement[bool]:
+    """The job's tenant is active, as the claim requires."""
+    return tenant_active(jobs.c.tenant_id)

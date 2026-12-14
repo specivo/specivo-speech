@@ -26,12 +26,20 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    from specivo_speech.core.error_text import safe_error
+    from specivo_speech.core.logs import MessagelessFormatter
+
+    handler = logging.StreamHandler()
+    handler.setFormatter(MessagelessFormatter("%(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     logging.getLogger("alembic.runtime.plugins").setLevel(logging.WARNING)
     from specivo_speech.core.settings import load_database_settings
 
     load_database_settings().require_database_password()
-    from specivo_speech.store import migrate
+    from specivo_speech.store import engine, migrate
+
+    # The schema owner's command: every statement (the audit row too) over the migration path.
+    engine.configure(sync=engine.make_migration_engine())
 
     try:
         if args.status:
@@ -43,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             migrate.run_migrations()
     except migrate.MigrationError as exc:
-        logging.getLogger("migrate").error("%s", exc)
+        logging.getLogger("migrate").error("%s", safe_error(exc))
         return 1
     after = migrate.current_revision()
     if after is not None and after != before and after == migrate.head_revision():

@@ -15,7 +15,7 @@ from typing import Any
 
 from sqlalchemy import Connection
 
-from specivo_speech.core import metrics
+from specivo_speech.core import metrics, webhook_events
 from specivo_speech.core.errors import ToolKilled
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.queue.config import QueueConfig
@@ -39,27 +39,45 @@ WORKER_CRASHED = {
 }
 
 
+# ``speech_job_failures_total{outcome}`` of a failed attempt queued again (else the job's status).
+RETRY = "retry"
+
+
 def is_retryable(exc: BaseException) -> bool:
     """A database ``DataError`` (a value it refuses) fails the same way on every attempt.
     A failed stage is judged by the error it failed with."""
+    cause, _stage = root_cause(exc)
+    return not isinstance(cause, _permanent_types())
+
+
+def _permanent_types() -> tuple[type[BaseException], ...]:
+    """The errors that fail a job at once (everything else is retried)."""
     from sqlalchemy.exc import DataError
 
     from specivo_speech.core.errors import PermanentFileError
     from specivo_speech.pipeline.planner import InvalidPlan
     from specivo_speech.registry.catalogue import UnknownModel
 
-    cause, _stage = root_cause(exc)
-    return not isinstance(cause, (PermanentFileError, UnknownModel, InvalidPlan, DataError))
+    return (PermanentFileError, UnknownModel, InvalidPlan, DataError)
 
 
 def _known_failures() -> list[tuple[type[BaseException], str, str]]:
-    from specivo_speech.core.errors import HandOverLimit, InvalidJobRequest, SourceMissing, UnsupportedInput
+    from specivo_speech.core.errors import (
+        HandOverLimit,
+        InvalidJobRequest,
+        RetimeFailed,
+        SourceMissing,
+        TranscriptMissing,
+        UnsupportedInput,
+    )
     from specivo_speech.core.models_dir import ModelNotInstalled
     from specivo_speech.pipeline.planner import InvalidPlan
     from specivo_speech.registry.catalogue import UnknownModel
 
     return [
         (SourceMissing, "source_missing", "The uploaded media is no longer available."),
+        (TranscriptMissing, "transcript_missing", "The transcript to re-time is no longer available."),
+        (RetimeFailed, "retime_failed", "The transcript could not be re-timed for the edited file."),
         (HandOverLimit, "handover_limit", "The job moved between workers too often."),
         (UnsupportedInput, "unsupported_input", "The uploaded file could not be read as audio or video."),
         (UnknownModel, "invalid_request", "The job's plan names a model this worker's catalogue does not have."),
@@ -67,6 +85,23 @@ def _known_failures() -> list[tuple[type[BaseException], str, str]]:
         (InvalidJobRequest, "invalid_request", "The job's request cannot be run; submit it again."),
         (ModelNotInstalled, "model_not_installed", "A model of the job's plan is not installed on the worker."),
     ]
+
+
+def known_failure_outcomes(pool: str) -> dict[str, tuple[str, ...]]:
+    """The codes of the known failures a job of ``pool`` can carry, each with the outcomes
+    of ``speech_job_failures_total`` it can have: ``failed`` for a permanent error, also
+    ``retry`` for one that is retried (``is_retryable``). A missing model only in the
+    pool that loads models."""
+    from specivo_speech.core import pools
+    from specivo_speech.core.models_dir import ModelNotInstalled
+
+    found: dict[str, tuple[str, ...]] = {}
+    for cls, code, _message in _known_failures():
+        if pool == pools.MEDIA and issubclass(cls, ModelNotInstalled):
+            continue
+        outcomes = ("failed",) if issubclass(cls, _permanent_types()) else (RETRY, "failed")
+        found[code] = tuple(dict.fromkeys(found.get(code, ()) + outcomes))
+    return found
 
 
 def client_error(exc: BaseException, pool: str | None = None) -> dict[str, object]:
@@ -81,10 +116,10 @@ def client_error(exc: BaseException, pool: str | None = None) -> dict[str, objec
 
 def _classify(exc: BaseException, pool: str | None) -> dict[str, object]:
     from specivo_speech.core import pools
-    from specivo_speech.core.errors import MEDIA_FAILED, MEDIA_REFUSALS, MediaRefused
+    from specivo_speech.core.errors import MEDIA_FAILED, MediaRefused
 
     if isinstance(exc, MediaRefused):
-        return {"code": exc.code, "message": MEDIA_REFUSALS[exc.code], "retryable": False}
+        return {"code": exc.code, "message": exc.message, "retryable": False}
     if isinstance(exc, PermanentStageError):
         return {"code": exc.code, "message": STAGE_FAILURES[exc.code], "retryable": False}
     found = [(code, message) for cls, code, message in _known_failures() if isinstance(exc, cls)]
@@ -98,9 +133,9 @@ def job_failed(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, error
     outbox.add(
         conn,
         tenant,
-        event_type="job.failed",
+        event_type=webhook_events.JOB_FAILED,
         subject_id=job_id,
-        payload={"job_id": str(job_id), "error": {"code": error.get("code"), "message": error.get("message")}},
+        payload=webhook_events.failed(job_id, error),
     )
 
 
@@ -111,13 +146,14 @@ def job_cancelled(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, vi
     safe point), ``hand_back``, ``retry`` (a retry was due) or ``lease_lost``.
     """
     job_events.add(conn, tenant, job_id, "cancelled", {"via": via})
-    outbox.add(conn, tenant, event_type="job.cancelled", subject_id=job_id, payload={"job_id": str(job_id)})
+    payload = webhook_events.cancelled(job_id)
+    outbox.add(conn, tenant, event_type=webhook_events.JOB_CANCELLED, subject_id=job_id, payload=payload)
 
 
 def _count(job: JobRow, status: str, code: str) -> None:
     """``speech_job_failures_total`` (and a retry, or the job's end)."""
     pool, kind = metrics.label(job.pool), metrics.label(job.type)
-    outcome = "retry" if status == "queued" else status
+    outcome = RETRY if status == "queued" else status
     metrics.JOB_FAILURES.labels(kind, pool, metrics.label(code), outcome).inc()
     if status == "queued":
         metrics.RETRIES.labels(pool).inc()

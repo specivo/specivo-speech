@@ -5,7 +5,10 @@ is built here, so no ``alembic.ini`` is needed. ``0001_baseline`` is the schema 
 every later change is a revision of its own (``0002_webhooks`` in 0.2.0), never an edit of
 an applied one.
 
-The command ``specivo-speech migrate`` is in ``cli/migrate.py``.
+The command ``specivo-speech migrate`` is in ``cli/migrate.py``. Migrations and grants run
+over ``MIGRATION_DATABASE_URL`` when it is set (normally a direct connection that bypasses a
+pooler), else over ``DATABASE_URL``. Both locks they take are transaction-scoped
+(``pg_advisory_xact_lock``), so they hold through a transaction pooler as well.
 
 Processes call ``prepare_schema()`` at start: with ``MIGRATE_ON_START`` (the default) it
 migrates, serialised by an advisory lock (``store/alembic/env.py``), so several processes
@@ -14,6 +17,9 @@ revision (migration is then a release step). That check only reads ``alembic_ver
 so processes that do not migrate need no DDL rights: a multi-tenant deployment runs
 ``specivo-speech migrate`` with an owner role and the services with
 ``MIGRATE_ON_START=false`` and a role that has only data rights.
+
+A SQLite database (the single-user local profile) starts at ``store.sqlite.FIRST_REVISION``
+from a frozen schema, then takes every later revision like PostgreSQL does.
 """
 
 from __future__ import annotations
@@ -31,6 +37,9 @@ from alembic.util.exc import CommandError
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.pool import NullPool
 
+from specivo_speech.core.error_text import OwnMessage, safe_error
+from specivo_speech.store import sqlite
+
 log = logging.getLogger("migrate")
 
 ALEMBIC_DIR = Path(__file__).parent / "alembic"
@@ -39,7 +48,7 @@ ALEMBIC_DIR = Path(__file__).parent / "alembic"
 MIGRATION_LOCK_KEY = 7_211_934_001
 
 
-class MigrationError(RuntimeError):
+class MigrationError(OwnMessage, RuntimeError):
     pass
 
 
@@ -49,12 +58,16 @@ def alembic_config() -> Config:
     return cfg
 
 
-def _engine(engine: Engine | None) -> tuple[Engine, bool]:
-    """The given engine, or a throw-away one from the settings (True: dispose it)."""
+def _engine(engine: Engine | None, *, migration: bool = True) -> tuple[Engine, bool]:
+    """The given engine, or a throw-away one from the settings (True: dispose it): on
+    ``MIGRATION_DATABASE_URL`` (else ``DATABASE_URL``), or with ``migration=False`` on
+    ``DATABASE_URL`` (a read that any role may do, through any pooler)."""
     if engine is not None:
         return engine, False
-    from specivo_speech.store.engine import make_sync_engine
+    from specivo_speech.store.engine import make_migration_engine, make_sync_engine
 
+    if migration:
+        return make_migration_engine(), True
     return make_sync_engine(poolclass=NullPool), True
 
 
@@ -64,11 +77,41 @@ def _run(engine: Engine | None, fn, *args: str) -> None:
         with eng.connect() as conn:
             cfg = alembic_config()
             cfg.attributes["connection"] = conn
-            fn(cfg, *args)
-            conn.commit()
+            if conn.dialect.name == sqlite.DIALECT:
+                _run_on_sqlite(conn, cfg, fn, *args)
+            else:
+                fn(cfg, *args)
+                conn.commit()
     finally:
         if own:
             eng.dispose()
+
+
+def _run_on_sqlite(conn: Connection, cfg: Config, fn, revision: str) -> None:
+    """The same in one transaction that checks the references; an empty database first gets
+    the frozen schema. Refuses a target below it."""
+    script = ScriptDirectory.from_config(cfg)
+    if revision == "base" or _is_before(script, revision, sqlite.FIRST_REVISION):
+        raise MigrationError(
+            f"a SQLite database starts at {sqlite.FIRST_REVISION}: it cannot be at an earlier revision"
+        )
+    with sqlite.migration(conn):
+        context = MigrationContext.configure(conn)
+        current = context.get_current_revision()
+        if current is not None and current not in {r.revision for r in script.walk_revisions()}:
+            raise MigrationError(
+                f"the database is at revision {current}, which this version does not know: a newer version made "
+                "it. Use that version, or restore a backup made before the upgrade"
+            )
+        if current is None:
+            sqlite.create_first_schema(conn)
+            context.stamp(script, sqlite.FIRST_REVISION)
+        fn(cfg, revision)
+
+
+def _is_before(script: ScriptDirectory, revision: str, other: str) -> bool:
+    """Whether ``revision`` is an ancestor of ``other``."""
+    return revision != other and revision in {r.revision for r in script.iterate_revisions(other, "base")}
 
 
 def run_migrations(engine: Engine | None = None, revision: str = "head") -> None:
@@ -91,7 +134,7 @@ def refresh_grants(engine: Engine | None = None) -> list[str]:
         if eng.dialect.name != "postgresql":
             return []
         with eng.begin() as conn:
-            if not _owns_schema(conn):
+            if not owns_schema(conn):
                 return []  # a data role (MIGRATE_ON_START at head): only the owner grants
             # The migrations' lock: processes starting together grant one after the other.
             conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
@@ -104,7 +147,7 @@ def refresh_grants(engine: Engine | None = None) -> list[str]:
             eng.dispose()
 
 
-def _owns_schema(conn: Connection) -> bool:
+def owns_schema(conn: Connection) -> bool:
     """Whether the connected role owns the tables (holds the owner's rights)."""
     owner = conn.execute(
         text(
@@ -124,8 +167,10 @@ def head_revision() -> str | None:
     return ScriptDirectory.from_config(alembic_config()).get_current_head()
 
 
-def current_revision(engine: Engine | None = None) -> str | None:
-    eng, own = _engine(engine)
+def current_revision(engine: Engine | None = None, *, migration: bool = True) -> str | None:
+    """The database's revision, read over the migration path (``migration=False``:
+    ``DATABASE_URL``)."""
+    eng, own = _engine(engine, migration=migration)
     try:
         with eng.connect() as conn:
             return MigrationContext.configure(conn).get_current_revision()
@@ -136,7 +181,7 @@ def current_revision(engine: Engine | None = None) -> str | None:
 
 def require_current_schema(engine: Engine | None = None) -> None:
     """Refuse to start when the database is not at the newest revision."""
-    current, head = current_revision(engine), head_revision()
+    current, head = current_revision(engine, migration=False), head_revision()
     if current != head:
         raise MigrationError(
             f"the database schema is at {current or 'no revision'}, this version needs {head}; "
@@ -145,11 +190,27 @@ def require_current_schema(engine: Engine | None = None) -> None:
 
 
 def prepare_schema(migrate_on_start: bool, engine: Engine | None = None) -> None:
-    """At process start: migrate, or check that the schema is current."""
+    """At process start: migrate (over ``MIGRATION_DATABASE_URL`` when it is set), or check
+    that the schema is current (over ``DATABASE_URL``)."""
     if migrate_on_start:
+        _warn_migrating_through_a_transaction_pooler(engine)
         run_migrations(engine)
     else:
         require_current_schema(engine)
+
+
+def _warn_migrating_through_a_transaction_pooler(engine: Engine | None) -> None:
+    if engine is not None:
+        return
+    from specivo_speech.core.settings import load_database_settings
+
+    settings = load_database_settings()
+    if settings.database_pooler == "transaction" and not settings.has_migration_url:
+        log.warning(
+            "MIGRATE_ON_START=true with DATABASE_POOLER=transaction and no MIGRATION_DATABASE_URL: the "
+            "migrations run through the pooler (long DDL may hit its query_timeout); set "
+            "MIGRATION_DATABASE_URL to a direct connection"
+        )
 
 
 def move_to(revision: str, engine: Engine | None = None) -> None:
@@ -162,8 +223,7 @@ def move_to(revision: str, engine: Engine | None = None) -> None:
         except CommandError as exc:
             raise MigrationError(f"unknown revision {revision!r}") from exc
     # Downgrade when the target is the current revision or one of its ancestors.
-    ancestors = {r.revision for r in script.iterate_revisions(current, "base")} if current else set()
-    if revision == "base" or revision in ancestors:
+    if revision == "base" or (current and (revision == current or _is_before(script, revision, current))):
         downgrade(engine, revision)
     else:
         run_migrations(engine, revision)
@@ -172,7 +232,7 @@ def move_to(revision: str, engine: Engine | None = None) -> None:
 def wait_for_schema(migrate_on_start: bool, stop: threading.Event, max_wait_secs: float = 60) -> bool:
     """At a daemon's start: wait until PostgreSQL answers (backing off up to 10 s), then
     ``prepare_schema``. False when ``stop`` was set meanwhile (a signal during the start);
-    ``RuntimeError`` when the database is not ready within ``max_wait_secs``."""
+    ``MigrationError`` when the database is not ready within ``max_wait_secs``."""
     from sqlalchemy.exc import OperationalError
 
     deadline = time.monotonic() + max_wait_secs
@@ -184,8 +244,8 @@ def wait_for_schema(migrate_on_start: bool, stop: threading.Event, max_wait_secs
         except OperationalError as exc:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError(f"PostgreSQL not ready after {max_wait_secs:.0f}s: {exc}") from exc
-            log.info("Waiting for PostgreSQL (%.0fs left)", remaining)
+                raise MigrationError(f"PostgreSQL not ready after {max_wait_secs:.0f}s: {safe_error(exc)}") from exc
+            log.info("Waiting for PostgreSQL (%.0fs left): %s", remaining, safe_error(exc))
             stop.wait(min(delay, remaining))
             delay = min(delay * 2, 10.0)
     return False

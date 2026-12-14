@@ -9,11 +9,13 @@ plus the clock skew between hosts and store) are orphans. They come from:
   purge, a retention sweep whose blob removal failed;
 - a delete whose blob removal failed after the row was gone (the API and the worker
   only log that);
-- an upload whose row was never written (a crash between blob and row).
+- an upload whose row was never written (a crash between blob and row);
+- an attempt of a fetch by URL that died after storing its content.
 
 What counts as wanted, per key kind (``blob.keys.parse``):
 
-- ``files/<id>/content``: the file row exists, names this key, and is not ``deleted``;
+- ``files/<id>/content`` and ``files/<id>/content-<attempt>``: the file row exists, names
+  this key, and is not ``deleted``;
 - ``transcripts/<id>.json.zst``: the transcript row exists, names this key and is not a
   tombstone (deleted);
 - ``work/<job_id>/...`` (stage checkpoints): the job is still queued or running. The
@@ -38,9 +40,9 @@ then likely down for every item. The stop event is checked between items.
 
 ``SweepLoop`` runs it in the housekeeper, in a thread of its own, every
 ``BLOB_SWEEP_SECS``. Only one housekeeper of a deployment sweeps per interval: the run
-holds a PostgreSQL session advisory lock (``store.locks``), and a housekeeper that does
-not get it skips that interval. Two runs at
-once (a transaction pooler that breaks session locks) only repeat each other's work.
+holds a lease (``store.leases``, the row ``blob_sweep`` of ``service_leases``), and a
+housekeeper that does not get it skips that interval. Two runs at once (a store call that
+hung past the lease's TTL) only repeat each other's work.
 """
 
 from __future__ import annotations
@@ -59,9 +61,10 @@ from sqlalchemy import Connection
 
 from specivo_speech.blob import keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.tenant import TenantContext
-from specivo_speech.store.engine import begin, sync_engine
-from specivo_speech.store.locks import BLOB_SWEEP_LOCK, SessionLock
+from specivo_speech.store.engine import begin
+from specivo_speech.store.leases import BLOB_SWEEP, RunLease
 from specivo_speech.store.repos import files, jobs, transcripts
 from specivo_speech.store.rows import BlobRef
 
@@ -144,7 +147,7 @@ def _log_unknown_key(size: int) -> None:
 
 def _store_error(report: SweepReport, what: str, exc: Exception) -> _EndRun:
     report.errors += 1
-    log.warning("Blob sweep: %s failed, ending the run: %s", what, _short(exc))
+    log.warning("Blob sweep: %s failed, ending the run: %s", what, safe_error(exc))
     return _EndRun("store error")
 
 
@@ -228,7 +231,7 @@ class BlobSweeper:
                 orphans = self._orphans(tenant, items)
             except Exception as exc:
                 report.errors += 1
-                log.warning("Blob sweep of tenant %s failed: %s", tenant_id, _short(exc))
+                log.warning("Blob sweep of tenant %s failed: %s", tenant_id, safe_error(exc))
                 continue
             self._delete_orphans(tenant, orphans, report, limits)
 
@@ -271,7 +274,7 @@ class BlobSweeper:
                 refs = kind.page(conn, self._row_cursors[kind.name], self.batch)
         except Exception as exc:
             report.errors += 1
-            log.warning("Could not read %s rows: %s", kind.name, _short(exc))
+            log.warning("Could not read %s rows: %s", kind.name, safe_error(exc))
             return
         self._row_cursors[kind.name] = refs[-1].id if len(refs) == self.batch else None
         for ref in refs:
@@ -295,7 +298,7 @@ class BlobSweeper:
                 return kind.is_stored(conn, tenant, ref.id, ref.blob_key)
         except Exception as exc:
             report.errors += 1
-            log.warning("Could not check the row of %s %s: %s", kind.name, ref.id, _short(exc))
+            log.warning("Could not check the row of %s %s: %s", kind.name, ref.id, safe_error(exc))
             return False
 
 
@@ -305,22 +308,23 @@ class Sweeper(Protocol):
 
 class SweepLoop:
     """Run ``sweeper`` every ``every_secs`` (the first time ``first_after_secs`` after
-    the start) in a daemon thread of its own, while this process holds the sweep lock.
-    ``stop()`` ends the current run between items and joins the thread. The
-    housekeeper's retention sweep runs in one too, with a lock of its own."""
+    the start) in a daemon thread of its own, each run under ``lease`` (default: the blob
+    sweep's, for the sweeper's ``max_secs``). ``stop()`` ends the current run between items
+    and joins the thread. The housekeeper's retention sweep runs in one too, with a lease of
+    its own."""
 
     def __init__(
         self,
         sweeper: Sweeper,
         every_secs: float,
         first_after_secs: float = 0.0,
-        lock: SessionLock | None = None,
+        lease: RunLease | None = None,
         name: str = "blob-sweep",
     ) -> None:
         self.sweeper = sweeper
         self.every_secs = every_secs
         self.first_after_secs = first_after_secs
-        self.lock = lock or SessionLock(BLOB_SWEEP_LOCK, sync_engine)
+        self.lease = lease or RunLease.for_run(BLOB_SWEEP, float(getattr(sweeper, "max_secs", 300.0)))
         self.name = name
         self.runs = 0
         self.skipped = 0
@@ -343,20 +347,20 @@ class SweepLoop:
         return True
 
     def run_now(self) -> Any:
-        """One run under the lock; None when another process holds it."""
+        """One run under the lease; None when another process holds it."""
         try:
-            if not self.lock.try_hold():
+            if not self.lease.try_take():
                 self.skipped += 1
-                log.debug("%s: another process holds the lock; skipping this interval", self.name)
+                log.debug("%s: another process holds the lease; skipping this interval", self.name)
                 return None
         except Exception as exc:
-            log.warning("%s: could not take the lock: %s", self.name, _short(exc))
+            log.warning("%s: could not take the lease: %s", self.name, safe_error(exc))
             return None
         try:
             self.runs += 1
             return self.sweeper.run_once(self._stop)
         finally:
-            self.lock.release()
+            self.lease.release()
 
     def _run(self) -> None:
         if self._stop.wait(self.first_after_secs):
@@ -365,9 +369,5 @@ class SweepLoop:
             try:
                 self.run_now()
             except Exception as exc:
-                log.warning("%s failed: %s", self.name, _short(exc))
+                log.warning("%s failed: %s", self.name, safe_error(exc))
             self._stop.wait(self.every_secs)
-
-
-def _short(exc: BaseException) -> str:
-    return (str(exc).strip() or type(exc).__name__)[:200]

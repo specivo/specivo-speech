@@ -8,7 +8,6 @@ from dataclasses import replace
 
 from sqlalchemy import Connection
 
-from specivo_speech.api.blobs import blob_io
 from specivo_speech.api.v1 import paging
 from specivo_speech.api.v1.errors import ApiError, ErrorCode, bad_request, not_found
 from specivo_speech.api.v1.render import job_event, job_resource, transcript_ids
@@ -20,10 +19,11 @@ from specivo_speech.api.v1.schemas.jobs import (
     JobResource,
     JobStatus,
 )
-from specivo_speech.api.v1.services import admission, audit_trail
+from specivo_speech.api.v1.services import admission, audit_trail, reservations
 from specivo_speech.api.v1.services.creates import Answer, job_location
 from specivo_speech.api.v1.services.files import remove_blobs
 from specivo_speech.blob.base import BlobStore
+from specivo_speech.core.audio_header import Header
 from specivo_speech.core.errors import FileInUse
 from specivo_speech.core.ids import time_bound
 from specivo_speech.core.settings import Settings
@@ -114,7 +114,9 @@ async def cancel(tenant: TenantContext, job_id: uuid.UUID) -> Answer:
     return Answer(status, job_resource(job), job_location(job.id))
 
 
-def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> JobRow:
+def _retry(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, settings: Settings, header: Header | None
+) -> JobRow:
     admission.lock_tenant(conn, tenant)  # tenant, then job and file: the order every submit locks in
     job = _found(jobs.get(conn, tenant, job_id, lock="update"))
     if job.status != JobStatus.FAILED:
@@ -124,17 +126,24 @@ def _retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID, settings:
     if source is None or source.status != "ready":
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job's input file is no longer available.")
     admission.admit(conn, tenant, settings, pools=(job.pool,), audio_ms=job.audio_ms)
+    # A conversion or an edit reserves its outputs again, by what is known of the file now.
+    estimate = reservations.of_job(job, reservations.Input(source, header, settings).source)
+    reserved = admission.reserve_output(conn, tenant, settings, estimate) if estimate else None
     previous = {"attempts": job.attempts, "error_code": (job.error or {}).get("code")}
-    retried = jobs.retry(conn, tenant, job_id)
+    retried = jobs.retry(conn, tenant, job_id, reserved)
     if retried is None:  # changed meanwhile
         raise ApiError(409, ErrorCode.JOB_NOT_RETRYABLE, "The job is no longer failed.")
     job_events.add(conn, tenant, job_id, "retried", {"source": "api", **previous})
     return retried
 
 
-async def retry(tenant: TenantContext, job_id: uuid.UUID, settings: Settings) -> Answer:
+async def retry(tenant: TenantContext, job_id: uuid.UUID, settings: Settings, store: BlobStore) -> Answer:
     async with abegin(tenant) as conn:
-        job = await conn.run_sync(_retry, tenant, job_id, settings)
+        job = _found(await conn.run_sync(jobs.get, tenant, job_id))
+    reserves = job.input_file_id is not None and reservations.writes_files(job)
+    header = await reservations.peek(store, tenant, job.input_file_id) if reserves else None
+    async with abegin(tenant) as conn:
+        job = await conn.run_sync(_retry, tenant, job_id, settings, header)
     return Answer(200, job_resource(job), job_location(job.id))
 
 
@@ -163,10 +172,9 @@ def _outputs(conn: Connection, tenant: TenantContext, job: JobRow) -> list[uuid.
 
 def _delete(
     conn: Connection, tenant: TenantContext, job_id: uuid.UUID, key_id: uuid.UUID | None
-) -> tuple[set[str], deletions.Deletion]:
+) -> tuple[deletions.Deletion, deletions.Deletion]:
+    """(its transcript's deletion, its outputs' deletion with the receipt the caller gets)."""
     job = _found(jobs.get(conn, tenant, job_id, lock="update"))
-    transcript_id = (job.result or {}).get("transcript_id")
-    keys = transcripts.blob_keys(conn, tenant, [uuid.UUID(transcript_id)]) if transcript_id else set()
     if job.status in _OPEN:
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
     asked = deletions.Asked("job_delete", key_id=key_id, job_id=job_id)
@@ -175,6 +183,7 @@ def _delete(
     except FileInUse:
         message = "A queued or running job reads an output of this job; cancel it first."
         raise ApiError(409, ErrorCode.FILE_IN_USE, message) from None
+    transcript = deletions.delete_transcripts(conn, tenant, transcript_ids([job]), asked)
     if not jobs.delete(conn, tenant, job_id):  # conditional on status: never an open job
         raise ApiError(409, ErrorCode.JOB_ACTIVE, "The job is queued or running; cancel it first.")
     gone, by_api = [GoneJob(job_id, job.webhook_endpoint_id)], deletions.Asked("api", key_id=key_id)
@@ -185,17 +194,18 @@ def _delete(
     audit_trail.record(
         conn, Action.JOB_DELETED, tenant, ("job", job_id), receipt_id=deletion.receipt_id, files=len(deletion.file_ids)
     )
-    return keys, deletion
+    return transcript, deletion
 
 
 async def delete(
     tenant: TenantContext, job_id: uuid.UUID, store: BlobStore, key_id: uuid.UUID | None = None
 ) -> uuid.UUID | None:
     """The job, its events, its transcript and its output files go; the input file stays
-    (a resource of its own). The receipt: of the outputs' deletion, or else of the job's."""
+    (a resource of its own). The receipt: of the outputs' deletion, or else of the job's; the
+    transcript has its own."""
     async with abegin(tenant) as conn:
-        keys, deletion = await conn.run_sync(_delete, tenant, job_id, key_id)
-    await blob_io(store.for_tenant(tenant).remove, keys)
+        transcript, deletion = await conn.run_sync(_delete, tenant, job_id, key_id)
+    await remove_blobs(tenant, store, transcript)
     await remove_blobs(tenant, store, deletion)
     return deletion.receipt_id
 

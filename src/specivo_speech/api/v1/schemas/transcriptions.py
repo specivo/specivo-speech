@@ -3,7 +3,7 @@
 Only options the service can honour are accepted; unknown fields are refused with
 ``422 invalid_params``, so a client never believes an option took effect when it did
 not. ``language_candidates``, ``code_switching`` and ``retention.transcript_days`` were
-added in 0.2.0. Later releases add fields (``hints``, ``processing``, ``fallback``,
+added in 0.2.0, ``processing`` in 0.4.0. Later releases add fields (``hints``, ``fallback``,
 ``audio``, ``webhook``, ``url``, speaker bounds, per-language model pins) without changing
 these; until then each of them is refused like any unknown field.
 """
@@ -119,6 +119,19 @@ LANGUAGE_CANDIDATES_TEXT = (
 )
 
 
+class Processing(StrEnum):
+    ANY = "any"  # whatever the deployment, tenant and key allow (local only unless all three allow a vendor)
+    LOCAL = "local"  # never send audio out of the deployment
+
+
+PROCESSING_TEXT = (
+    "`any` (default): the planner may choose a remote engine when the deployment, the tenant's vendor "
+    "allow-list and this key all allow its vendor and a credential exists (local only otherwise, the "
+    "default of every level). `local`: no audio leaves the deployment; a remote model pinned with it is "
+    "422 `policy_forbids_remote`. A request can only narrow what the levels above allow. Added in 0.4.0."
+)
+
+
 class Tier(StrEnum):
     FAST = "fast"
     BALANCED = "balanced"
@@ -156,6 +169,7 @@ class TranscriptionOptions(RequestModel):
         default=None, description="Pins per stage; without them the planner chooses (see `GET /v1/capabilities`)."
     )
     word_timings: WordTimings = WordTimings.PREFERRED
+    processing: Processing = Field(default=Processing.ANY, description=PROCESSING_TEXT)
     diarization: DiarizationMode | Diarization = Field(
         default=DiarizationMode.PREFERRED,
         description="A mode (`required`, `preferred`, `off`) or an object with `mode`.",

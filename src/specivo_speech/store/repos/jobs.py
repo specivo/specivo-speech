@@ -32,7 +32,7 @@ transcript is still live.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -40,10 +40,19 @@ from typing import Any
 from sqlalchemy import Connection, case, func, insert, literal_column, select, union_all, update
 from sqlalchemy import delete as sql_delete
 
-from specivo_speech.core import metrics, pools, tracing
+from specivo_speech.core import edits, pools, tracing
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.store.notify import wake
-from specivo_speech.store.repos._rows import RowLock, all_rows, changed, identity, locked, one, one_or_none
+from specivo_speech.store.repos._rows import (
+    RowLock,
+    all_rows,
+    changed,
+    identity,
+    locked,
+    of_active_tenant,
+    one,
+    one_or_none,
+)
 from specivo_speech.store.rows import JobRow
 from specivo_speech.store.scope import cross_tenant, tenant_scoped
 from specivo_speech.store.tables import files, jobs
@@ -72,10 +81,14 @@ class NewJob:
     # The job's audio (milliseconds) as known at submit: the probed duration, or the
     # input's size at ADMISSION_AUDIO_KBPS; None: unknown (the quotas count 0).
     audio_ms: int | None = None
-    # The trace the job's spans continue: the creating request's (core.tracing).
-    trace_parent: str | None = field(default_factory=tracing.current_traceparent)
+    # The trace the job's spans continue: the creating request's
+    # (``core.tracing.current_traceparent()``); None: a trace of its own. Without a default,
+    # so that no caller forgets it.
+    trace_parent: str | None = field(kw_only=True)
     # The webhook endpoint the job's events go to (the request's ``webhook_endpoint_id``).
     webhook_endpoint_id: uuid.UUID | None = None
+    # What its outputs are expected to take in the blob store (core.output_sizes); None: none.
+    reserved_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -198,12 +211,12 @@ def create(conn: Connection, tenant: TenantContext, new: NewJob) -> JobRow:
             audio_ms=new.audio_ms,
             trace_parent=tracing.valid_traceparent(new.trace_parent),
             webhook_endpoint_id=new.webhook_endpoint_id,
+            reserved_bytes=new.reserved_bytes,
         )
         .returning(*COLUMNS)
     )
     job = one(conn, stmt, JobRow)
     wake(conn, job.pool)
-    metrics.JOBS_SUBMITTED.labels(metrics.label(job.type), metrics.label(job.pool)).inc()
     return job
 
 
@@ -309,6 +322,20 @@ def producer(conn: Connection, tenant: TenantContext, output: uuid.UUID, input_f
 
 
 @tenant_scoped
+def timeline_files(
+    conn: Connection, tenant: TenantContext, transcript_id: uuid.UUID, job_id: uuid.UUID
+) -> tuple[uuid.UUID, ...]:
+    """The files whose playback the times of a transcript match, from the job that made it: every
+    output of the edit that re-timed it (``source.timeline.file_id`` names the first), else the
+    file the job transcribed. Empty when the job is gone. Added in 0.4.0."""
+    job = get(conn, tenant, job_id)
+    if job is None:
+        return ()
+    retimed = edits.retimed_files(job.result, transcript_id)
+    return retimed or ((job.input_file_id,) if job.input_file_id else ())
+
+
+@tenant_scoped
 def cancel(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> tuple[str, JobRow] | None:
     """Cancel a job. Returns what happened and the job after it, or None when unknown:
 
@@ -360,6 +387,19 @@ def list_recent(conn: Connection, tenant: TenantContext, limit: int = 50) -> lis
 
 
 @tenant_scoped
+def webhook_endpoints_of(
+    conn: Connection, tenant: TenantContext, job_ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, uuid.UUID]:
+    """The webhook endpoint each of these jobs named (those that named none are left out)."""
+    stmt = select(jobs.c.id, jobs.c.webhook_endpoint_id).where(
+        jobs.c.tenant_id == tenant.tenant_id,
+        jobs.c.id.in_(list(job_ids)),
+        jobs.c.webhook_endpoint_id.is_not(None),
+    )
+    return {row.id: row.webhook_endpoint_id for row in conn.execute(stmt)}
+
+
+@tenant_scoped
 def delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> bool:
     """Delete a finished job (not queued or running); its events and transcript rows go
     with it (cascade). False when it is unknown or still open."""
@@ -370,10 +410,13 @@ def delete(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> bool:
 
 
 @tenant_scoped
-def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow | None:
+def retry(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, reserved_bytes: int | None = None
+) -> JobRow | None:
     """Put a ``failed`` job back in the queue with fresh attempts, lease losses and
     hand-overs; None when not failed. Its stage records and progress are cleared: a
-    retried job starts from its first stage (checkpoints end with the job)."""
+    retried job starts from its first stage (checkpoints end with the job).
+    ``reserved_bytes``: what its outputs are expected to take now (None: none)."""
     stmt = (
         update(jobs)
         .where(jobs.c.tenant_id == tenant.tenant_id, jobs.c.id == job_id, jobs.c.status == "failed")
@@ -389,6 +432,7 @@ def retry(conn: Connection, tenant: TenantContext, job_id: uuid.UUID) -> JobRow 
             error=None,
             result=None,
             run_after=utcnow(),
+            reserved_bytes=reserved_bytes,
             started_at=None,
             finished_at=None,
             expires_at=None,
@@ -580,6 +624,16 @@ def set_audio_ms(
 
 
 @tenant_scoped
+def set_reserved_bytes(
+    conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, worker_id: uuid.UUID, reserved_bytes: int
+) -> bool:
+    """What the job's outputs are expected to take, as its worker's probe tells (it replaces
+    the estimate made at submit). False when the job is no longer ours."""
+    stmt = update(jobs).where(*_mine(tenant, job_id, worker_id)).values(reserved_bytes=reserved_bytes)
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
 def recover_lease(
     conn: Connection, tenant: TenantContext, job_id: uuid.UUID, *, max_lease_losses: int, error: dict[str, Any]
 ) -> LeaseOutcome | None:
@@ -617,6 +671,14 @@ def recover_lease(
     if outcome.status == "queued":
         wake(conn, pool)
     return outcome
+
+
+@cross_tenant
+def end_all_leases(conn: Connection) -> int:
+    """Let the lease of every running job run out now; how many. The sweep then recovers
+    them (``recover_lease``). Only where no worker can be running (``queue.recovery.take_over``)."""
+    stmt = update(jobs).where(jobs.c.status == _RUNNING).values(lease_expires_at=utc_after(-1))
+    return conn.execute(stmt).rowcount
 
 
 @cross_tenant
@@ -660,24 +722,33 @@ class PoolLoad:
 @cross_tenant
 def load_by_pool(conn: Connection) -> dict[str, PoolLoad]:
     """Queued and running jobs of every tenant by pool. Reads only open jobs, through
-    ``ix_jobs_claim`` (queued) and ``ix_jobs_running`` (running), never finished ones."""
+    ``ix_jobs_claim`` (queued), ``ix_jobs_parked`` (the queued jobs of suspended tenants) and
+    ``ix_jobs_running`` (running), never finished ones. A suspended tenant's job, parked or
+    not, counts as queued and never as the longest-waiting one: nobody can claim it."""
     # One statement, so one snapshot: a job claimed meanwhile is never counted twice or
     # not at all. Each branch keeps its own partial index.
     expired = func.count().filter(jobs.c.lease_expires_at < utcnow())
     audio = func.coalesce(func.sum(jobs.c.audio_ms), 0)
-    oldest = func.min(jobs.c.run_after).filter(jobs.c.run_after <= utcnow())
+    oldest = func.min(jobs.c.run_after).filter(jobs.c.run_after <= utcnow(), of_active_tenant())
     none = literal_column("NULL", UTCDateTime())
     queued = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"), audio, oldest)
     running = select(_RUNNING.label("status"), jobs.c.pool, func.count(), expired, literal_column("0"), none)
+    parked = select(_QUEUED.label("status"), jobs.c.pool, func.count(), literal_column("0"), audio, none)
     stmt = union_all(
-        queued.where(jobs.c.status == _QUEUED).group_by(jobs.c.pool),
+        queued.where(jobs.c.status == _QUEUED, jobs.c.parked_at.is_(None)).group_by(jobs.c.pool),
+        parked.where(jobs.c.status == _QUEUED, jobs.c.parked_at.is_not(None)).group_by(jobs.c.pool),
         running.where(jobs.c.status == _RUNNING).group_by(jobs.c.pool),
     )
     load: dict[str, PoolLoad] = {}
     for status, pool, count, lost, audio_ms, first in conn.execute(stmt):
         now = load.get(pool, PoolLoad())
         if status == "queued":
-            load[pool] = replace(now, queued=count, queued_audio_ms=int(audio_ms), oldest_claimable=first)
+            load[pool] = replace(
+                now,
+                queued=now.queued + count,
+                queued_audio_ms=now.queued_audio_ms + int(audio_ms),
+                oldest_claimable=first or now.oldest_claimable,
+            )
         else:
             load[pool] = replace(now, running=count, expired_leases=lost)
     return load

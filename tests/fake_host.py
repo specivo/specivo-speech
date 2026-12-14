@@ -157,6 +157,18 @@ class FakeHost:
     def loadable(self) -> list[str]:
         return list(self.installed)
 
+    def warn_left_out(self) -> None:
+        """Every fake model fits."""
+
+    def loadable_entries(self) -> list[Any]:
+        from specivo_speech.registry import catalogue
+
+        found = [catalogue.cached().get(model_id) for model_id in self.installed]
+        return [entry for entry in found if entry is not None]
+
+    def prime_metrics(self, entries: list[Any]) -> None:
+        """The model pool's own series: nothing to prime for fake models."""
+
     def loaded_ids(self) -> list[str]:
         return [self.loaded] if self.loaded else []
 

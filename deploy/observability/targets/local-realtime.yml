@@ -1,0 +1,4 @@
+# Targets of deploy/local with --profile realtime: the probe port (9400)
+# of each service, reached over its own metrics network (profiles/local-realtime.yml).
+- targets: ["realtime:9400"]
+  labels: {service: realtime}

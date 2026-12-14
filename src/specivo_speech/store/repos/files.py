@@ -53,6 +53,8 @@ class NewFile:
     # from the end of each job that reads it.
     keep_secs: int | None = None
     after_use: bool = False
+    # False: no ``file.expiring`` event about it.
+    notify_before_expiry: bool = True
 
 
 def _expiry(keep_secs: int | None) -> Any:
@@ -87,6 +89,7 @@ _COLUMNS = (
     files.c.media,
     files.c.derived_from_id,
     files.c.keep_after_use_secs,
+    files.c.notify_before_expiry,
     # ``expires_at`` has passed, on the database's clock when the row was read.
     and_(files.c.expires_at.is_not(None), files.c.expires_at <= utcnow()).label("expired"),
 )
@@ -131,10 +134,77 @@ def create(conn: Connection, tenant: TenantContext, new: NewFile) -> FileRow:
             metadata=new.metadata,
             expires_at=_expiry(new.keep_secs),
             keep_after_use_secs=_after_use(new.keep_secs, new.after_use),
+            notify_before_expiry=new.notify_before_expiry,
         )
         .returning(*_COLUMNS)
     )
     return one(conn, stmt, FileRow)
+
+
+@dataclass(frozen=True)
+class NewPendingFile:
+    """A file whose content comes later (fetch by URL, added in 0.4.0): no blob yet."""
+
+    id: uuid.UUID
+    filename: str | None = None
+    client_ref: str | None = None
+    metadata: dict[str, Any] | None = None
+    keep_secs: int | None = None
+    after_use: bool = False
+    notify_before_expiry: bool = True
+
+
+@tenant_scoped
+def create_pending(conn: Connection, tenant: TenantContext, new: NewPendingFile) -> FileRow:
+    """Record a ``pending`` source whose content is fetched later (``mark_fetched``)."""
+    stmt = (
+        insert(files)
+        .values(
+            **identity(new.id),
+            tenant_id=tenant.tenant_id,
+            status="pending",
+            role="source",
+            filename=new.filename,
+            client_ref=new.client_ref,
+            metadata=new.metadata,
+            expires_at=_expiry(new.keep_secs),
+            keep_after_use_secs=_after_use(new.keep_secs, new.after_use),
+            notify_before_expiry=new.notify_before_expiry,
+        )
+        .returning(*_COLUMNS)
+    )
+    return one(conn, stmt, FileRow)
+
+
+@dataclass(frozen=True)
+class StoredContent:
+    blob_key: str
+    size: int
+    sha256: str
+
+
+@tenant_scoped
+def mark_fetched(conn: Connection, tenant: TenantContext, file_id: uuid.UUID, content: StoredContent) -> bool:
+    """A ``pending`` file's content is stored: ``ready``. False when it is no longer pending."""
+    stmt = (
+        update(files)
+        .where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id, files.c.status == "pending")
+        .values(
+            status="ready", blob_key=content.blob_key, bytes=content.size, sha256=content.sha256, updated_at=utcnow()
+        )
+    )
+    return changed(conn.execute(stmt))
+
+
+@tenant_scoped
+def mark_failed(conn: Connection, tenant: TenantContext, file_id: uuid.UUID) -> bool:
+    """A ``pending`` file's content could not be had: ``failed``. False when it is no longer pending."""
+    stmt = (
+        update(files)
+        .where(files.c.tenant_id == tenant.tenant_id, files.c.id == file_id, files.c.status == "pending")
+        .values(status="failed", updated_at=utcnow())
+    )
+    return changed(conn.execute(stmt))
 
 
 @tenant_scoped
@@ -387,15 +457,16 @@ class Expiring:
 
 @tenant_scoped
 def expiring(conn: Connection, tenant: TenantContext, within_secs: float, limit: int) -> list[Expiring]:
-    """The tenant's live files (not recognition audio) that expire within ``within_secs``
-    and have no notice for that expiry yet, soonest first, locked (skipping those another
-    housekeeper holds)."""
+    """The tenant's live files (not recognition audio, nor one whose client asked for no
+    notice) that expire within ``within_secs`` and have no notice for that expiry yet,
+    soonest first, locked (skipping those another housekeeper holds)."""
     stmt = (
         select(files.c.id, files.c.expires_at)
         .where(
             files.c.tenant_id == tenant.tenant_id,
             files.c.status != "deleted",
             files.c.role != "recognition",
+            files.c.notify_before_expiry,
             files.c.expires_at.is_not(None),
             files.c.expires_at > utcnow(),
             files.c.expires_at <= utc_after(within_secs),

@@ -21,7 +21,7 @@ client can poll as a fallback when no event arrived after a while.
 |---|---|---|
 | `queued` | Waiting for a worker; also after a hand-back or a retry with backoff | No |
 | `running` | A worker holds it. `stage` and `progress` say how far it got | No |
-| `succeeded` | The transcript is ready: `result.transcript_id` | Yes |
+| `succeeded` | The transcript is ready: `result.transcript_id`, and `result.transcript_expires_at` says until when | Yes |
 | `failed` | `error.code` says why, `error.retryable` whether a retry may help | Yes |
 | `cancelled` | Cancelled on request | Yes |
 
@@ -41,12 +41,21 @@ While it runs:
 `warnings[]` on a succeeded job lists what a preferred stage could not do, for example
 `alignment_unavailable` or `diarization_failed`.
 
+`result.transcript_expires_at` (added in 0.3.0) is when retention deletes the transcript: the
+time it was stored plus the job's `retention.transcript_days`, or the date the operator's
+retention backfill gave it. Fetch the transcript before then; afterwards
+`GET /v1/transcripts/{id}` answers `410 transcript_expired`. It is `null` when the transcript is
+kept until deleted, or is already gone. An edit that made a transcript
+(`result.retimed_transcript_id`, added in 0.4.0) shows its expiry there too. While an expired transcript waits for the sweep, it
+shows a past time. See [Retention](retention.md).
+
 ## How often to poll
 
 A sensible pattern: poll every 2 seconds for the first half minute, then back off to every 10 to
 30 seconds, longer for long recordings. A one-hour recording takes minutes on a GPU and can take
-longer on a CPU. There is no limit on polling in this release, but keep it modest: every poll is
-a database read.
+longer on a CPU. Polling has no limit of its own, but keep it modest: every poll is a database
+read, and a deployment may limit the requests of a key or a tenant per minute (`429
+rate_limited`, see [Rate limits and quotas](limits.md)).
 
 ```mermaid
 sequenceDiagram
@@ -84,7 +93,8 @@ creation time (`created_after`, `created_before`, with a time zone offset such a
 `preparing`, `prepared`, `converting` (added in 0.2.0), `handed_over`, `stage_started`, `stage_finished`, `stage_retry`,
 `stage_restored`, `retry_scheduled`, `handed_back`, `lease_lost`, `cancel_requested`,
 `cancelled`, `retried`, `succeeded`, `failed`. Events carry ids, codes and timings, never
-content.
+content. Since 0.3.0 the `claimed` event's `data` has `wait_ms`: how long the job waited in the
+queue, from when it became claimable to the claim.
 
 ## Cancel
 
@@ -104,13 +114,20 @@ The input file is kept.
 attempts, starting from the first stage. It needs the input file to still exist; otherwise, or
 for a job that did not fail, `409 job_not_retryable`.
 
+Since 0.3.0 a retry is admitted like a new job: the tenant's queue limits and audio quotas apply,
+so it can answer `429 queue_full`, `429 quota_exceeded` or `413 too_large`
+([Rate limits and quotas](limits.md)).
+
 Look at `error.retryable` first: a job that failed with `unsupported_input` or `no_speech` fails
 the same way again.
 
 ## Delete
 
 `DELETE /v1/jobs/{id}` deletes the job, its events and its transcript, and answers `204`. A
-queued or running job answers `409 job_active`: cancel it first. The input file is a resource of
+queued or running job answers `409 job_active`: cancel it first. Since 0.3.0 the answer always
+carries a `Deletion-Receipt` header: when no output files went with the job, the receipt lists
+the job itself. A `job.deleted` [webhook](webhooks.md#retention-events) follows, after
+`transcript.deleted` when the transcript went with it (added in 0.4.0). The input file is a resource of
 its own: delete it with `DELETE /v1/files/{id}`, or submit with
 `"retention": {"source": "delete_on_success"}` to have it deleted when the job succeeds.
 

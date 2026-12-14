@@ -1,8 +1,8 @@
 # Getting started
 
 This page runs Specivo Speech on your machine with the development stack from the repository,
-installs two small models, and transcribes a file. You need Docker with Compose, `make`, `curl`
-and about 5 GB of disk for the images and models.
+installs two small models, and transcribes a file. You need Docker with Compose, `make`, `curl`,
+8 GB of memory and about 5 GB of disk for the images and models.
 
 ## 1. Start the stack
 
@@ -28,13 +28,14 @@ one-off `models` service, the only one allowed to write the models directory:
 
 ```sh
 docker compose -p specivo-speech-dev -f deploy/local/compose.yml \
-  run --rm models install whisper-small wav2vec2-base-960h-en
+  -f deploy/local/compose.postgres.yml run --rm models install whisper-small wav2vec2-base-960h-en
 ```
 
 The command downloads the pinned files, checks their sha256 and writes a manifest. The voice
 activity model ships inside a library and needs no install. List the whole catalogue with
 `run --rm models list`. The daemon registers the new models on its next heartbeat; then
-`GET /v1/capabilities` shows them.
+`GET /v1/capabilities` shows them. One that is missing there may be too large for the daemon's
+memory ([An installed model is not offered](operators/models.md#an-installed-model-is-not-offered)).
 
 ## 3. Get a key
 
@@ -45,7 +46,8 @@ export SPEECH_URL=http://localhost:8037
 ```
 
 `make dev-key` creates a tenant `dev` and a key with the `admin` and `operator` scopes, for
-development only. The key is printed once.
+development only. The key is printed once. On a computer that other people use too,
+keep the key out of curl's arguments ([Authentication](integrators/authentication.md)).
 
 ## 4. Transcribe a file
 
@@ -78,7 +80,7 @@ The first job takes longer: the daemon loads the models.
 - `GET /v1/jobs/JOB_ID/events`: what happened to the job, step by step.
 - `GET /v1/admin/status` (operator scope): the queue per pool and the live workers with their
   models.
-- `docker compose -p specivo-speech-dev -f deploy/local/compose.yml logs daemon media`: the
+- `docker compose -p specivo-speech-dev -f deploy/local/compose.yml -f deploy/local/compose.postgres.yml logs daemon media`: the
   workers' logs, which show ids and timings but never the text.
 
 Stop the stack with `make dev-down`; the database and the models are kept.

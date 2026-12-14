@@ -1,8 +1,18 @@
-"""Database engines and transactions: one driver (psycopg 3), sync and async.
+"""Database engines and transactions, sync and async: psycopg 3 on PostgreSQL.
 
-The daemon, the commands and the migrations use the synchronous engine; the API and the
-realtime worker the asynchronous one. Both are made lazily from ``DatabaseSettings`` on
-first use; a process may configure them first (pool sizes, a test database).
+The daemon, the commands and the migrations use the synchronous engine (its pool:
+``WORKER_DB_POOL_*``); the API and the realtime worker the asynchronous one. Both are made
+lazily from ``DatabaseSettings`` (``DATABASE_URL``) on first use; a process may configure
+them first (pool sizes, a test database). Migrations and grants use an engine without a
+pool on ``MIGRATION_DATABASE_URL`` (``make_migration_engine``).
+
+Nothing here depends on a session: no session ``SET``, no session advisory lock, no
+temporary table, no held cursor, no server-side prepared statement. The same code works
+directly and through PgBouncer in session or transaction mode. Only ``store.notify``
+LISTENs, on a connection of its own, and not behind a transaction pooler.
+
+The single-user local profile runs the same code on a SQLite file; what its connections and
+transactions do differently is in ``store.sqlite``.
 
 Transactions belong to the caller: ``begin()`` / ``abegin()`` open one, short, unit of
 work. Repository functions never begin or commit. Nothing slow runs inside a
@@ -23,13 +33,17 @@ from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import URL, Connection, Engine, create_engine, event, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
 from specivo_speech.core import settings as core_settings
+from specivo_speech.core.error_text import safe_error
+from specivo_speech.core.secret_files import read_secret_file
 from specivo_speech.core.settings import DatabaseSettings, load_database_settings
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store import sqlite
 from specivo_speech.store.scope import transaction_tenant
 
 APPLICATION_NAME = "specivo-speech"
@@ -59,31 +73,64 @@ _async: AsyncEngine | None = None
 _hooks: list[Callable[[Engine], None]] = []
 
 
-def make_sync_engine(settings: DatabaseSettings | None = None, **options: Any) -> Engine:
-    """A synchronous engine; ``options`` go to ``create_engine`` (pool sizes, poolclass)."""
-    settings = settings or load_database_settings()
+def _engine_options(url: URL, options: dict[str, Any]) -> dict[str, Any]:
     options.setdefault("pool_pre_ping", True)
-    options.setdefault("connect_args", dict(CONNECT_ARGS))
+    options.setdefault("connect_args", sqlite.connect_args() if sqlite.is_sqlite(url) else dict(CONNECT_ARGS))
     # Statement parameters (client references, metadata, file names) never reach an
     # exception message or a log line.
     options.setdefault("hide_parameters", True)
-    engine = create_engine(settings.database_url, **options)
+    return options
+
+
+def _read_password_per_connection(engine: Engine, settings: DatabaseSettings) -> None:
+    """With ``DATABASE_PASSWORD_FILE``, read the file for every new connection (a sidecar
+    may rewrite it with a fresh token; pooled connections keep theirs)."""
+    path = settings.database_password_file
+    if path is None:
+        return
+
+    @event.listens_for(engine, "do_connect")
+    def _password(dialect: Any, conn_rec: Any, cargs: Any, cparams: dict[str, Any]) -> None:
+        cparams["password"] = read_secret_file(path, "DATABASE_PASSWORD_FILE")
+
+
+def _finish(engine: Engine, settings: DatabaseSettings) -> None:
+    if sqlite.is_sqlite(engine.url):
+        sqlite.install(engine)
+    else:
+        _read_password_per_connection(engine, settings)
     for hook in _hooks:
         hook(engine)
+
+
+def make_sync_engine(settings: DatabaseSettings | None = None, **options: Any) -> Engine:
+    """A synchronous engine; ``options`` go to ``create_engine`` (pool sizes, poolclass)."""
+    settings = settings or load_database_settings()
+    url = settings.database_url
+    engine = create_engine(url, **_engine_options(url, options))
+    _finish(engine, settings)
+    return engine
+
+
+def make_migration_engine(settings: DatabaseSettings | None = None) -> Engine:
+    """A synchronous engine without a pool on ``MIGRATION_DATABASE_URL`` (else
+    ``DATABASE_URL``): migrations, grants and the owner's checks."""
+    settings = settings or load_database_settings()
+    url = settings.migration_url
+    engine = create_engine(url, **_engine_options(url, {"poolclass": NullPool}))
+    _finish(engine, settings)
     return engine
 
 
 def make_async_engine(settings: DatabaseSettings | None = None, **options: Any) -> AsyncEngine:
-    """An asynchronous engine on the same URL (psycopg's async mode)."""
+    """An asynchronous engine on the same URL (psycopg's async mode; aiosqlite)."""
     settings = settings or load_database_settings()
-    options.setdefault("pool_pre_ping", True)
-    options.setdefault("connect_args", dict(CONNECT_ARGS))
-    # Statement parameters (client references, metadata, file names) never reach an
-    # exception message or a log line.
-    options.setdefault("hide_parameters", True)
-    engine = create_async_engine(settings.database_url, **options)
-    for hook in _hooks:
-        hook(engine.sync_engine)
+    url = settings.database_url
+    if sqlite.is_sqlite(url):
+        url = url.set(drivername=sqlite.ASYNC_DRIVER)
+        options.setdefault("poolclass", AsyncAdaptedQueuePool)  # the driver's default keeps no connection
+    engine = create_async_engine(url, **_engine_options(url, options))
+    _finish(engine.sync_engine, settings)
     return engine
 
 
@@ -107,7 +154,8 @@ def configure(*, sync: Engine | None = None, async_: AsyncEngine | None = None) 
 def sync_engine() -> Engine:
     global _sync
     if _sync is None:
-        _sync = make_sync_engine(pool_size=2, max_overflow=4, pool_timeout=10)
+        settings = load_database_settings()
+        _sync = make_sync_engine(settings, **settings.worker_pool_options())
     return _sync
 
 
@@ -176,6 +224,20 @@ def db_unreachable(exc: BaseException) -> bool:
     return isinstance(exc, OperationalError) or commit_outcome_unknown(exc)
 
 
+def lock_refused(exc: BaseException) -> bool:
+    """A statement gave up waiting for a lock: ``lock_timeout`` on PostgreSQL, the busy
+    timeout on SQLite. Its transaction did nothing."""
+    return sqlite.is_locked(exc) or getattr(getattr(exc, "orig", None), "sqlstate", None) == "55P03"
+
+
+def unreachable_reason(exc: BaseException) -> str:
+    """What to log about a ``db_unreachable`` error: on SQLite the file is there, but another
+    transaction keeps its write lock."""
+    if sqlite.is_locked(exc):
+        return f"Database locked by another transaction for over {sqlite.BUSY_TIMEOUT_SECS:g}s"
+    return f"Database unreachable ({safe_error(exc)})"
+
+
 def commit_outcome_unknown(exc: BaseException) -> bool:
     """True when the connection broke, so the transaction may have committed or not.
 
@@ -186,6 +248,7 @@ def commit_outcome_unknown(exc: BaseException) -> bool:
 
 
 async def ping() -> None:
-    """One round trip to the database (readiness); raises when it does not answer."""
-    async with async_engine().connect() as conn:
+    """One round trip to the database (readiness), without a transaction: on SQLite one
+    would wait for the write lock. Raises when it does not answer."""
+    async with aread() as conn:
         await conn.execute(text("SELECT 1"))

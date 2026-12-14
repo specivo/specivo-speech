@@ -31,22 +31,21 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
 
-from fastapi import BackgroundTasks, FastAPI, Query, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
 from specivo_speech.api.v1 import http as v1_http
+from specivo_speech.api.v1 import observe, security
 from specivo_speech.api.v1.errors import ErrorCode, retry_later
 from specivo_speech.api.v1.readiness import ReadyCache
-from specivo_speech.api.v1.routers import recognize as contract
 from specivo_speech.api.v1.routers._contract import route
 from specivo_speech.api.v1.routers.service import METRICS_ROUTE, get_metrics
 from specivo_speech.api.v1.schemas.health import Liveness, Readiness
-from specivo_speech.api.v1.schemas.recognize import RecognizeQuery, RecognizeStatus
-from specivo_speech.core import observability
-from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings, get_settings
-from specivo_speech.realtime import flow, http, status, usage
+from specivo_speech.api.v1.settings import request_limits
+from specivo_speech.core import metrics, observability
+from specivo_speech.core.settings import RealtimeSettings, get_realtime_settings
+from specivo_speech.realtime import http, routes
 from specivo_speech.realtime.pinned import PinnedModels, build
 from specivo_speech.realtime.service import RecognizeService
 from specivo_speech.store import engine as store_engine
@@ -83,6 +82,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         owns_engine = await _start(app)
+        prime_metrics(app)
         interval = app.state.settings.keepwarm_secs
         # waits for the models to be ready, then keeps their memory in use
         keepwarm = app.state.models.keep_warm(interval, app.state.decode_slots) if interval > 0 else None
@@ -106,10 +106,9 @@ def create_app(
         openapi_url=None,
     )
     app.state.models = models if models is not None else (PinnedModels.of(service) if service else None)
-    app.state.settings = settings or get_realtime_settings()
-    app.state.decode_slots = flow.Slots(flow.MAX_PARALLEL_DECODES)
-    app.state.body_slots = flow.Slots(flow.MAX_PARALLEL_BODIES)
-    app.state.abandoned_rows = usage.AbandonedRows()
+    routes.prepare(app, settings or get_realtime_settings())
+    # The key check of the shared routes reads this worker's settings, never the API's.
+    app.dependency_overrides[request_limits] = lambda: app.state.settings
     http.install(app)
 
     app.add_api_route("/healthz", healthz, methods=["GET"], response_model=Liveness, **route(scope=None))
@@ -117,8 +116,7 @@ def create_app(
     app.add_api_route(
         "/metrics", get_metrics, methods=["GET"], response_class=Response, include_in_schema=False, **METRICS_ROUTE
     )
-    app.add_api_route(http.RECOGNIZE_PATH, recognize, methods=["POST"], **contract.route_kwargs())
-    app.add_api_route(http.STATUS_PATH, recognize_status, methods=["GET"], **contract.status_route_kwargs())
+    routes.add(app)
     return app
 
 
@@ -128,21 +126,34 @@ async def _start(app: FastAPI) -> bool:
     whether this app configured the engine (and disposes of it)."""
     if app.state.models is not None:
         return False
-    models = build(app.state.settings)  # a bad REALTIME_MODELS stops the start before any database work
-    api_settings = get_settings()
-    api_settings.require_database_password()
+    settings: RealtimeSettings = app.state.settings
+    models = build(settings)  # a bad REALTIME_MODELS stops the start before any database work
+    settings.require_database_password()
     from specivo_speech.store.migrate import prepare_schema
 
-    await asyncio.to_thread(prepare_schema, api_settings.migrate_on_start)
+    await asyncio.to_thread(prepare_schema, settings.migrate_on_start)
     # Key lookups and usage records only: a small pool (the API's default is sized for
     # uploads), and a short wait for a connection, well inside a request's deadline
     # (REALTIME_DB_POOL_*, core.settings_database).
-    pool = app.state.settings.realtime_pool_options()
-    store_engine.configure(async_=store_engine.make_async_engine(**pool))
+    store_engine.configure(async_=store_engine.make_async_engine(settings, **settings.realtime_pool_options()))
     app.state.models = models
-    app.state.observed = observability.start("realtime", app.state.settings, _ready_from_thread(app))
+    app.state.observed = observability.start("realtime", settings, _ready_from_thread(app))
     app.state.loader = asyncio.create_task(asyncio.to_thread(app.state.models.load_and_warm_up))
     return True
+
+
+def prime_metrics(app: FastAPI) -> None:
+    """The series this worker exports, at 0 before its first request (``core.metrics.prime``):
+    its routes, rate limits, recognize calls, model loads and recognized audio per pinned
+    model, and the media tools that decode the audio."""
+    from specivo_speech.media import runner as media_runner
+
+    models: PinnedModels = app.state.models
+    observe.prime(app)
+    security.prime_metrics(webhook_sends=False)
+    routes.prime_metrics(models)
+    metrics.prime(metrics.MODEL_LOAD_SECONDS, [(model_id, models.device) for model_id in models.ids])
+    media_runner.prime_metrics()
 
 
 def _ready_from_thread(app: FastAPI) -> Callable[[], bool]:
@@ -179,24 +190,6 @@ async def readyz(request: Request) -> Readiness:
     if models is None or not models.ready or not await DATABASE_READY.ready():
         raise retry_later(503, ErrorCode.NOT_READY, "The service is not ready.")
     return Readiness()
-
-
-# -- /v1/recognize ------------------------------------------------------------------
-
-
-async def recognize_status(request: Request) -> RecognizeStatus:
-    """The worker's pinned models, gates and slots (``realtime.status``); the `operator` scope."""
-    state = request.app.state
-    return status.snapshot(state.models, state.settings, state.decode_slots, state.body_slots)
-
-
-async def recognize(
-    request: Request, query: Annotated[RecognizeQuery, Query()], background: BackgroundTasks
-) -> dict[str, Any]:
-    params = flow.Params(query.model, query.language, query.words, query.text)
-    answer = await flow.run(request, params)
-    background.add_task(usage.record, answer.usage)
-    return answer.body
 
 
 app = create_app()

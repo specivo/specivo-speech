@@ -1,0 +1,40 @@
+# Optional overlay: remote engines (added in 0.4.0). Without it no audio leaves the
+# deployment, and the inference daemon has no way out (internal networks only).
+#
+#   docker compose -f compose.yml -f compose.remote-engines.yml up -d
+#
+# It turns the deployment's switch on for the API and the inference daemon, gives the daemon
+# the secret key (it opens the vendor credentials of a remote job; derived per purpose, see
+# docs/operators/remote-engines.md) and one network with a way out, remote_egress, on a
+# bridge of a fixed name so the host's firewall can narrow it. Docker does not filter by
+# port: allow only HTTPS to your vendors from that bridge, for example with iptables
+#
+#   iptables -I DOCKER-USER -i speech-remote0 -j DROP
+#   iptables -I DOCKER-USER -i speech-remote0 -p tcp --dport 443 -d VENDOR_CIDR -j ACCEPT
+#   iptables -I DOCKER-USER -i speech-remote0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+#
+# (and DNS, if the daemon's resolver is not Docker's own). The checks of the service stay in
+# force on top: https only, every address public unless REMOTE_ENGINES_ALLOW_CIDRS says
+# otherwise for a deployment credential, metadata addresses always refused.
+#
+# The remote models themselves go in the catalogue overlay (MODELS_OVERLAY_DIR) of both the
+# API and the daemon; credentials and the tenants' and keys' permissions are set with
+# `specivo-speech remote` (see docs/operators/remote-engines.md).
+
+services:
+  speech-api:
+    environment:
+      REMOTE_ENGINES_ENABLED: "true"
+
+  speech-daemon:
+    environment:
+      REMOTE_ENGINES_ENABLED: "true"
+      SPEECH_SECRET_KEY: ${SPEECH_SECRET_KEY:?set SPEECH_SECRET_KEY}
+      SPEECH_PREVIOUS_SECRET_KEYS: ${SPEECH_PREVIOUS_SECRET_KEYS:-}
+    networks: [media_db_net, metrics_daemon, remote_egress]
+
+networks:
+  # The inference daemon's only way out: to the vendors' APIs (narrow it on the host, above).
+  remote_egress:
+    driver_opts:
+      com.docker.network.bridge.name: speech-remote0

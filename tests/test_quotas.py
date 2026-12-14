@@ -21,6 +21,9 @@ from tests import helpers
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.v1 import CONTENT, create_job, error, field_codes, transcribe, upload
 
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
+
 HOUR_MS = 3_600_000
 
 
@@ -122,8 +125,8 @@ class TestQueueLimits:
 
     async def test_the_pool_ceiling_counts_every_tenant(self, client: AsyncClient, test_settings, monkeypatch) -> None:
         monkeypatch.setattr(test_settings, "pool_max_queued_hours", 1)
-        job = await create_job(client, headers=other_headers())
-        _set_audio(job["id"], HOUR_MS)
+        _set_audio((await create_job(client, headers=other_headers()))["id"], HOUR_MS // 2)
+        _set_audio((await create_job(client))["id"], HOUR_MS // 2)  # each has its share: half of it
         found = error(await transcribe(client, (await upload(client))["id"]), 429)
         assert (found["code"], found["details"]["quota"]) == ("queue_full", "pool_max_queued_hours")
         assert "used" not in found["details"]  # other tenants' queue stays private
@@ -200,7 +203,11 @@ class TestAudioQuotas:
         [
             (None, 16_000 * 60, 60_000),  # 128 kbit/s: 16000 bytes a second
             ({"duration_ms": 1234}, 16_000 * 60, 1234),
-            ({"duration_ms": 1234, "duration_estimated": True}, 16_000 * 60, 60_000),
+            # A container whose header only estimates: what is stored was measured.
+            ({"duration_ms": 1234, "container": "mp3"}, 16_000 * 60, 1234),
+            ({"duration_ms": 1234, "has_video": True}, 16_000 * 60, 1234),
+            ({"duration_ms": None, "container": "mp3"}, 16_000 * 60, 60_000),
+            ({"duration_ms": True}, 16_000 * 60, 60_000),
             (None, None, None),
         ],
     )
@@ -263,7 +270,7 @@ class TestStorage:
         file = await upload(client, content=b"x" * 1000)
         helpers.add_recognition_copy(helpers.store_of(test_settings), north.context, uuid.UUID(file["id"]), b"y" * 5000)
         with begin(north.context) as conn:
-            assert consumption.storage_bytes(conn, north.context) == 1000
+            assert consumption.storage(conn, north.context).total == 1000
 
 
 class TestRetry:
@@ -400,12 +407,17 @@ class TestConsumptionRepo:
         from specivo_speech.store.repos import jobs
 
         with begin() as conn:
-            jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference", audio_ms=1000))
-            jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
+            jobs.create(
+                conn,
+                north.context,
+                jobs.NewJob(id=new_id(), request={}, pool="inference", audio_ms=1000, trace_parent=None),
+            )
+            jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference", trace_parent=None))
         helpers.claim()
         with begin(north.context) as conn:
             found = consumption.open_jobs(conn, north.context)
             assert found.queued_jobs == 1
             assert found.open_audio_ms == 1000
             assert found.queued_audio_ms == 0  # the queued one is not probed yet
-            assert consumption.pool_queued_audio_ms(conn, "inference") == 0
+            queue = consumption.pool_queue(conn, "inference", north.id)
+            assert (queue.audio_ms, queue.own_jobs, queue.other_tenants) == (0, 1, 0)

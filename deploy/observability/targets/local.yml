@@ -1,0 +1,6 @@
+# Targets of deploy/local (api and housekeeper, which always run): the probe port
+# (9400) of each service, reached over its own metrics network (profiles/local.yml).
+- targets: ["api:9400"]
+  labels: {service: api}
+- targets: ["housekeeper:9400"]
+  labels: {service: housekeeper}

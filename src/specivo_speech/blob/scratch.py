@@ -22,6 +22,8 @@ import uuid
 from collections.abc import Collection
 from pathlib import Path
 
+from specivo_speech.core.error_text import safe_error
+
 log = logging.getLogger("daemon.scratch")
 
 
@@ -52,7 +54,7 @@ def remove_stale(base: str | Path, live: Collection[uuid.UUID], min_age_secs: fl
     except FileNotFoundError:
         return 0
     except OSError as exc:
-        log.warning("Could not list the scratch directory: %s", exc)
+        log.warning("Could not list the scratch directory %s: %s", base, safe_error(exc))
         return 0
     removed = 0
     oldest = time.time() - min_age_secs
@@ -65,7 +67,7 @@ def remove_stale(base: str | Path, live: Collection[uuid.UUID], min_age_secs: fl
         except FileNotFoundError:
             continue  # another daemon removed it first
         except OSError as exc:
-            log.warning("Could not remove the scratch directory of worker %s: %s", owner, exc)
+            log.warning("Could not remove the scratch directory %s: %s", entry.path, safe_error(exc))
             continue
         removed += 1
     if removed:

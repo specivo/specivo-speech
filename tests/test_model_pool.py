@@ -206,6 +206,44 @@ def test_a_load_leaves_room_for_the_decode_working_memory_of_the_job(rig: Rig) -
     assert p.used_mb() == 1000, "only the loaded memory is counted as used"
 
 
+def test_a_loaded_model_gets_its_decode_memory_back_before_it_is_used_again(rig: Rig) -> None:
+    p = rig.pool(host_mb=3000)
+    for job in (["dec-a"], ["rec-b", "align-en"]):  # the second fills what dec-a decoded in
+        p.expect(job)
+        for model_id in job:
+            p.load("aligner" if model_id.startswith("align") else "recognizer", model_id)
+            rig.tick()
+    assert sorted(p.loaded_ids()) == ["align-en", "dec-a", "rec-b"]
+    rig.trims.clear()
+
+    p.expect(["dec-a"])
+    p.load("recognizer", "dec-a")
+
+    assert "dec-a" in p.loaded_ids() and p.used_mb() + 1500 <= 3000
+    assert _loads(p)["dec-a"] == 1 and rig.trims == [1]
+
+
+def test_using_a_loaded_model_keeps_the_jobs_recognizer_loaded(rig: Rig) -> None:
+    p = rig.pool(host_mb=3000)
+    for kind, model_id in (("recognizer", "dec-a"), ("vad", "vad"), ("recognizer", "rec-b")):
+        p.expect([model_id])
+        p.load(kind, model_id)  # type: ignore[arg-type]
+        rig.tick()
+    with p.using("recognizer", "rec-b"):  # a guest holds it, so only dec-a could go
+        p.expect(["vad", "dec-a"])
+        p.load("vad", "vad")  # decodes in no room of its own: the job's recogniser makes it later
+        assert sorted(p.loaded_ids()) == ["dec-a", "rec-b", "vad"]
+
+
+def test_a_loaded_model_is_used_even_when_nothing_can_make_room(rig: Rig) -> None:
+    p = rig.pool(host_mb=3000)
+    p.expect(["dec-a"])
+    p.load("recognizer", "dec-a")
+    p.budget = Budget(1200)  # less than it needs to decode, and nothing else is loaded
+    p.load("recognizer", "dec-a")
+    assert p.loaded_ids() == ["dec-a"]
+
+
 def test_decode_memory_of_models_outside_the_job_is_not_reserved(rig: Rig) -> None:
     p = rig.pool(host_mb=3000)
     p.load("recognizer", "dec-a")  # outside the job below
@@ -298,6 +336,20 @@ def test_warm_models_are_pinned_and_must_fit(rig: Rig) -> None:
     assert p.unload_idle(10) == ["diar"], "warm models stay through idle unload"
     with pytest.raises(ModelDoesNotFit, match="WARM_MODELS"):
         rig.pool(host_mb=3500, warm=("rec-a", "rec-c")).load_warm()
+
+
+def test_the_log_names_the_warm_model_that_failed(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    p = rig.pool(host_mb=2100, warm=("rec-a",))
+
+    def broken(slot: object) -> None:
+        raise RuntimeError("a library's words")
+
+    monkeypatch.setattr(p, "_ensure", broken)
+    with pytest.raises(RuntimeError):
+        p.load_warm()
+    assert "Warm model rec-a could not be loaded" in caplog.text and "library" not in caplog.text
 
 
 def test_a_warm_model_that_cannot_load_here_stops_the_start(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -503,6 +555,93 @@ def test_loadable_leaves_out_what_never_fits(rig: Rig, monkeypatch: pytest.Monke
     assert seen == [["cpu"], ["mps"]]
 
 
+# -- installed models left out for their size ---------------------------------------
+
+
+def _whisper_in(tmp: Path, budget_mb: int, **kw: Any) -> ModelPool:
+    """``whisper-base`` of the real catalogue, on the CPU."""
+    return ModelPool(device="cpu", compute_type="int8", catalogue=BASE, models_dir=tmp, budget=Budget(budget_mb), **kw)
+
+
+@pytest.fixture
+def only_whisper(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: ["whisper-base"]
+    )
+
+
+def test_a_model_too_large_for_the_budget_is_named_with_the_settings(only_whisper: None, tmp_path: Path) -> None:
+    p = _whisper_in(tmp_path, 2937)
+    (found,) = p.left_out()
+    assert p.loadable() == []
+    assert (found.model_id, found.device, found.room_mb, found.budget_mb) == ("whisper-base", "cpu", 2937, 2937)
+    assert found.need_mb + found.decode_mb > 2937
+    text = str(found)
+    assert f"it needs {found.need_mb + found.decode_mb} MB on cpu" in text and "the budget is 2937 MB." in text
+    assert "WORKER_MEMORY_BUDGET_MB, WHISPER_BATCH_SIZE (now 16)" in text
+
+    smaller = _whisper_in(tmp_path, 2937, whisper_batch_size=4)
+    assert smaller.left_out() == [] and smaller.loadable() == ["whisper-base"]
+
+
+def test_a_model_that_does_not_fit_beside_the_warm_ones_says_so(rig: Rig) -> None:
+    p = rig.pool(host_mb=3500, warm=("rec-a",))
+    p.load_warm()
+    assert [m.model_id for m in p.left_out()] == ["rec-c"]
+    assert "the budget is 3500 MB, of which warm models hold 1000 MB" in str(p.left_out()[0])
+    assert "WHISPER" not in str(p.left_out()[0]) and "GIGAAM" not in str(p.left_out()[0])  # its batch is the default
+
+    assumed = rig.pool(host_mb=3500, warm=("rec-a",))
+    assumed.assume_warm()
+    assert assumed.left_out() == p.left_out() and assumed.loaded_ids() == []
+
+
+def test_the_decode_memory_of_a_warm_model_is_named_as_its_own(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    turbo = "whisper-large-v3-turbo"
+    monkeypatch.setattr(
+        "specivo_speech.registry.installed.loadable_ids", lambda cat, models_dir, devices: ["silero-vad-v6", turbo]
+    )
+    p = _whisper_in(tmp_path, 10760, warm=(turbo,))
+    p.assume_warm()
+    (found,) = p.left_out()
+    assert (found.model_id, found.decodes_for) == ("silero-vad-v6", turbo)
+    assert f"{found.decode_mb} MB to keep free for the warm model {turbo} to decode" in str(found)
+    assert found.settings == ("WORKER_MEMORY_BUDGET_MB", "WHISPER_BATCH_SIZE (now 16)", "WARM_MODELS")
+
+
+def test_the_gpu_and_a_large_gigaam_batch_name_their_own_settings(rig: Rig) -> None:
+    p = rig.pool(device="cuda", budget=Budget(None, 2000), gigaam_batch_size=8)
+    (found,) = [m for m in p.left_out() if m.model_id == "rec-c"]
+    assert found.settings == ("WORKER_GPU_MEMORY_BUDGET_MB", "GIGAAM_BATCH_SIZE (now 8)")
+
+
+def test_a_left_out_model_is_logged_once(rig: Rig, caplog: pytest.LogCaptureFixture) -> None:
+    p = rig.pool(host_mb=2400)
+    p.warn_left_out()
+    p.warn_left_out()  # the next heartbeat
+    warnings = [r.getMessage().split(" ")[0] for r in caplog.records if r.levelname == "WARNING"]
+    assert sorted(warnings) == ["dec-a", "rec-c"]
+
+
+def test_a_starting_worker_warns_of_what_it_leaves_out(
+    only_whisper: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from contextlib import nullcontext
+
+    from specivo_speech.core.settings import DaemonSettings
+    from specivo_speech.queue.config import QueueConfig
+    from specivo_speech.store.repos import workers
+    from specivo_speech.workers import daemon_main
+
+    rows: list[Any] = []
+    monkeypatch.setattr("specivo_speech.store.engine.begin", lambda: nullcontext())
+    monkeypatch.setattr(workers, "register", lambda conn, worker: rows.append(worker))
+    settings = DaemonSettings(DEVICE="cpu", WORKER_MEMORY_BUDGET_MB="2937")
+    daemon_main.register(QueueConfig(pools=("inference",)), settings, daemon_main._model_pool(settings))
+    assert rows[0].installed == []
+    assert [r.getMessage().split(" ")[0] for r in caplog.records if r.levelname == "WARNING"] == ["whisper-base"]
+
+
 # -- the budget's default ----------------------------------------------------------
 
 
@@ -570,6 +709,19 @@ def test_the_daemon_builds_the_pool_from_its_settings_and_stops_on_bad_warm_mode
     with pytest.raises(SystemExit) as stopped:
         daemon_main._load_warm(Broken(), ("whisper-base",))
     assert stopped.value.code == 2
+
+
+def test_a_failed_warm_load_is_logged_with_its_stack(caplog: pytest.LogCaptureFixture) -> None:
+    from specivo_speech.workers import daemon_main
+
+    class Broken:
+        def load_warm(self) -> None:
+            raise RuntimeError("a library's words")
+
+    with pytest.raises(SystemExit):
+        daemon_main._load_warm(Broken(), ("whisper-base",))
+    (record,) = [r for r in caplog.records if "WARM_MODELS" in r.message]
+    assert record.exc_info is not None and "library" not in record.message
 
 
 def test_the_cpu_server_examples_realtime_budget_holds_its_pinned_model() -> None:

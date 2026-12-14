@@ -16,11 +16,15 @@ from specivo_speech.api import throttle_audit
 from specivo_speech.core import keys as keygen
 from specivo_speech.store import guard, migrate
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import audit
+from specivo_speech.store.repos import audit, clock
 from specivo_speech.store.tables import audit_log, audit_settings
-from tests import v1
+from tests import helpers, v1
 from tests.conftest import Tenant, auth_headers, operator_headers
+from tests.databases import ON_SQLITE
 from tests.webhooks_kit import local_settings, register
+
+# Also run on SQLite (SPEECH_TEST_DB=sqlite) and through PgBouncer (make test-pgbouncer).
+pytestmark = [pytest.mark.both_dialects, pytest.mark.pgbouncer]
 
 URL = "/v1/admin/audit-log"
 RECEIVER = "http://127.0.0.1:9/hooks"
@@ -82,11 +86,12 @@ def test_the_database_sets_id_time_and_role(db: Engine) -> None:
         audit.record(conn, audit.AuditEntry(audit.Action.SCHEMA_MIGRATED, "cli", details={"to_revision": "x"}))
     [row] = audit_rows()
     with guard.unguarded(), begin() as conn:
-        user = conn.execute(text("SELECT current_user")).scalar_one()
+        user = "local" if ON_SQLITE else conn.execute(text("SELECT current_user")).scalar_one()
         assert row.db_role == user and row.id >= 1
-        assert abs((conn.execute(text("SELECT now()")).scalar_one() - row.at).total_seconds()) < 60
-        with pytest.raises(IntegrityError):
-            conn.execute(insert(audit_log).values(actor_kind="cli", action="Not An Action"))
+        assert abs((clock.now(conn) - row.at).total_seconds()) < 60
+        if not ON_SQLITE:  # the form of an action is a regular expression
+            with pytest.raises(IntegrityError):
+                conn.execute(insert(audit_log).values(actor_kind="cli", action="Not An Action"))
 
 
 # -- the CLI --------------------------------------------------------------------------------------
@@ -120,6 +125,9 @@ def test_operator_commands_are_audited(db: Engine, capsys) -> None:
     created = rows[1]
     assert created.details == {"prefix": prefix, "scopes": ["read"], "operator": False}
     assert set(rows[5].details) == {"quotas", "retention"} and rows[5].details["quotas"] == {"max_priority": 7}
+    of_the_key = [r for r in rows if r.action.startswith("key.")]
+    assert {r.target_kind for r in of_the_key} == {"key"} and len({r.target_id for r in of_the_key}) == 1
+    assert all(r.details["prefix"] == prefix for r in of_the_key)
     stored = repr([(r.details, r.target_id) for r in rows])
     assert "lake" not in stored and "ci" not in stored.replace("cli", "") and key not in stored
 
@@ -160,10 +168,46 @@ def test_the_audit_command_lists_rows_and_sets_the_retention(db: Engine, capsys)
         conn.execute(update(audit_settings).values(retention_days=365))
 
 
+def test_the_audit_command_lists_one_tenants_rows(db: Engine, north: Tenant, south: Tenant, capsys) -> None:
+    from specivo_speech.cli.audit import main
+
+    with begin() as conn:
+        for tenant, target in ((north, "north-key"), (south, "south-key")):
+            audit.record(
+                conn, audit.AuditEntry(audit.Action.KEY_CREATED, "system", tenant_id=tenant.id, target_id=target)
+            )
+        audit.record(conn, audit.AuditEntry(audit.Action.RETENTION_RUN, "system"))
+    for given in (north.name, str(north.id)):
+        assert main(["list", "--json", "--tenant", given]) == 0
+        out = capsys.readouterr().out
+        assert "north-key" in out and len(out.splitlines()) == 1
+    assert main(["list", "--tenant", "nobody"]) == 1
+    assert "no tenant named 'nobody'" in capsys.readouterr().err
+
+
+def test_the_audit_command_takes_a_tenants_id_before_a_name(db: Engine, north: Tenant, capsys) -> None:
+    """A tenant may be named like another one's id: the id still means that other tenant."""
+    from specivo_speech.cli.audit import main
+    from tests.conftest import make_tenant
+
+    namesake = make_tenant(str(north.id))
+    unknown = str(uuid.uuid4())
+    by_name = make_tenant(unknown)  # looks like an id, and no tenant has that id
+    with begin() as conn:
+        for tenant, target in ((north, "north-key"), (namesake, "namesake-key"), (by_name, "by-name-key")):
+            entry = audit.AuditEntry(audit.Action.KEY_CREATED, "system", tenant_id=tenant.id, target_id=target)
+            audit.record(conn, entry)
+    for given, target in ((str(north.id), "north-key"), (str(namesake.id), "namesake-key"), (unknown, "by-name-key")):
+        assert main(["list", "--json", "--tenant", given]) == 0
+        out = capsys.readouterr().out
+        assert target in out and len(out.splitlines()) == 1
+
+
+@pytest.mark.pg_only  # revisions before the first SQLite schema
 def test_a_migration_to_the_head_is_audited(store_engines: Engine, monkeypatch, capsys) -> None:
     from specivo_speech.cli.migrate import main
 
-    monkeypatch.setattr(migrate, "_engine", lambda engine: (store_engines, False))
+    monkeypatch.setattr(migrate, "_engine", lambda engine, migration=True: (store_engines, False))
     try:
         assert main(["--to", "0007_audit_log"]) == 0
         with begin() as conn:
@@ -300,12 +344,8 @@ def test_the_throttle_audit_caps_rows_per_address_and_per_minute() -> None:
 
 def _old_row(days: int) -> None:
     with guard.unguarded(), begin() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO audit_log (at, actor_kind, action) VALUES (now() - make_interval(days => :d), 'cli', :a)"
-            ),
-            {"d": days, "a": "schema.migrated"},
-        )
+        at = clock.now(conn) - timedelta(days=days)
+        conn.execute(insert(audit_log).values(at=at, actor_kind="cli", action="schema.migrated"))
 
 
 def test_expiry_keeps_the_retention_never_less_than_30_days_and_audits_itself(db: Engine) -> None:
@@ -358,9 +398,53 @@ def test_a_purge_is_audited_without_the_tenant_name(db: Engine, tmp_path) -> Non
     assert set(row.details) == {"receipt_id", "counts", "blobs"} and "orchard" not in repr(row)
 
 
+def _row_with_address(tenant: Tenant) -> None:
+    with begin() as conn:
+        audit.record(conn, audit.AuditEntry(audit.Action.KEY_CREATED, "key", tenant_id=tenant.id, ip="192.0.2.7"))
+
+
+def test_a_purge_clears_the_tenants_client_addresses(db: Engine, north: Tenant, south: Tenant, tmp_path) -> None:
+    from specivo_speech.blob.local import LocalBlobStore
+    from specivo_speech.housekeeper import purge
+    from specivo_speech.store.repos import tenants
+
+    _row_with_address(north)
+    _row_with_address(south)
+    with begin() as conn:
+        assert audit.clear_addresses(conn, north.context) == 0  # only of a tenant being purged
+        tenants.mark_deleting(conn, north.id)
+    purge.purge_pending(LocalBlobStore(tmp_path))
+    assert [(r.tenant_id, r.ip) for r in audit_rows("key.created")] == [(north.id, None), (south.id, "192.0.2.7")]
+    [row] = audit_rows("audit_log.addresses_cleared")
+    assert (row.tenant_id, row.actor_kind, row.target_kind, row.target_id, row.details) == (
+        *(north.id, "system", "tenant", str(north.id)),
+        {"rows": 1},
+    )
+    _row_with_address(north)  # requests that were under way when the purge ran
+    _row_with_address(north)
+    with begin() as conn:
+        assert audit.clear_addresses(conn, north.context) == 2
+        assert audit.clear_addresses(conn, north.context) == 0  # nothing left: no row either
+    assert [r.details["rows"] for r in audit_rows("audit_log.addresses_cleared")] == [1, 2]
+
+
+def test_one_tenant_cannot_flood_the_log_with_killed_tools(db: Engine, north: Tenant, south: Tenant) -> None:
+    job, other = helpers.running_conversion(north), helpers.running_conversion(south)
+    with begin(north.context) as conn:
+        assert not audit.record_tool_killed(conn, north.context, other, "cpu")  # another tenant's job
+        written = [audit.record_tool_killed(conn, north.context, job, "cpu") for _ in range(12)]
+    assert written == [True] * audit.TOOL_KILLED_PER_HOUR + [False] * 2
+    with begin(south.context) as conn:
+        assert audit.record_tool_killed(conn, south.context, other, "output")
+    rows = audit_rows("media.tool_killed")
+    assert len(rows) == audit.TOOL_KILLED_PER_HOUR + 1
+    assert (rows[0].actor_kind, rows[0].target_id, rows[0].details) == ("system", str(job), {"limit": "cpu"})
+
+
 # -- the migration --------------------------------------------------------------------------------
 
 
+@pytest.mark.pg_only
 def test_the_audit_revision_upgrades_and_downgrades(store_engines: Engine) -> None:
     try:
         migrate.downgrade(store_engines, "0006_job_trace")

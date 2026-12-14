@@ -12,17 +12,18 @@ flowchart LR
   end
   subgraph Installed["Installed: what can load"]
     MD[("MODELS_DIR<br/>installed.json per model")]
-    W["workers table:<br/>each live inference worker's<br/>loadable models"]
+    W["workers table:<br/>each inference worker's pool<br/>and loadable models"]
   end
   Y --> CAT["Merged catalogue"]
   O --> CAT
   MD --> W
-  CAT --> AV["Available =<br/>models every live<br/>inference worker can load"]
+  CAT --> AV["Available, per pool =<br/>models every live worker<br/>of the pool can load"]
   W --> AV
   RQ["Request:<br/>language, tier, pins,<br/>word_timings, diarization"] --> PL["Planner<br/>pipeline/planner.py"]
   AV --> PL
   RR["ROUTING_RULES"] --> PL
-  PL -- "a model per stage" --> PLAN["jobs.plan<br/>run as stored"]
+  IP["INFERENCE_POOLS"] --> PL
+  PL -- "the pool and a model per stage" --> PLAN["jobs.plan<br/>run as stored"]
   PL -- "cannot run" --> X["422 at submit"]
   AV --> CAP["GET /v1/capabilities<br/>GET /v1/models"]
 ```
@@ -39,8 +40,13 @@ plus an optional overlay directory of the deployment (`MODELS_OVERLAY_DIR`). An 
   language detection, window length (`max_chunk_ms`, which can only shorten the engine's
   window), use on the realtime path);
 - the devices it runs on, with the memory it holds loaded (`memory_mb`) and the working memory a
-  running job needs on top (`decode_mb`);
-- its licence (code, weights, attribution) and the licence class `use`;
+  running job needs on top (`decode_mb`), and where those figures come from: `measured: true`
+  when this model was measured on that device, `measured_as: <id>` (added in 0.3.0) when they
+  copy the measurement of another model of the same architecture and size, neither for an
+  estimate. GigaAM's `decode_mb` is for a batch of 4 and a daemon
+  scales it with a larger `GIGAAM_BATCH_SIZE`;
+- its licence (code, weights, attribution), the licence class `use`, and its `status`
+  (`experimental` since 0.3.0 for a model whose weights state no licence we could verify);
 - its artifacts, pinned to a model hub commit or to URLs, with every file's size and sha256.
 
 The shipped catalogue has seven recognisers (`whisper-base`, `whisper-small`,
@@ -66,10 +72,12 @@ licence accepted when the licence asks for it, adapter importable, and listed fo
 model's kind loads on, and small enough for its memory budget beside its warm models (`memory_mb` plus `decode_mb`). It
 refreshes this on its heartbeat.
 
-**Available means every live inference worker has it.** Any inference worker may claim any
-inference job, so a model that only some workers have is not routed to; the API logs a warning
+**Available means every live worker of the pool has it.** Any worker of a pool may claim any
+job of the pool, so a model that only some of them have is not routed to; the API logs a warning
 that names the models only some workers have. A worker counts as live when it was heard from in the last
-300 seconds. The rule for operators follows: install the same models on every inference worker.
+300 seconds. The rule for operators follows: install the same models on every inference worker of a
+pool. A deployment has one inference pool, `inference`, unless `INFERENCE_POOLS` names others
+([Pools](#pools)).
 
 ## The planner
 
@@ -105,8 +113,57 @@ that names the models only some workers have. A worker counts as live when it wa
    ends with a warning.
 7. **Voice activity:** the available `vad` model.
 
+With several inference pools these rules run once for each ([Pools](#pools)).
+
 Every choice keeps its reason (`pin`, `deployment[0]`, `tier`, ...) in the plan, which
 `GET /v1/jobs/{id}` shows, and the transcript's `stages` record which model ran.
+
+### Pools
+
+Added in 0.4.0. `INFERENCE_POOLS` on the API names the inference pools in order of preference, for
+example `gpu:on_demand,cpu`; the daemons claim from them (`WORKER_POOLS=gpu`, `WORKER_POOLS=cpu`).
+One worker runs every stage of a job, so `pipeline/pool_choice.py` plans the request for each pool
+on that pool's models alone. Among the pools that can run it, the best match wins:
+
+1. a pinned recogniser, or the first deployment rule that applies (a lower rule number wins);
+2. the nearest tier of the recogniser (the more accurate one on a tie);
+3. a local recogniser before a remote one;
+4. the pool where fewer `preferred` stages (word timings, diarization) are unavailable;
+5. the order of `INFERENCE_POOLS`.
+
+A pool without what the request **requires** (the aligner for `word_timings=required`, a diarizer
+for `diarization=required`) cannot run it. A stage that is only `preferred` decides between pools
+that are equal up to there, never against the tier; where it is missing the stage is `unavailable`,
+as in one pool. With detection, the recogniser that detects the language counts, not those
+of the single languages. A pool that has one language and no detector takes a plain `auto` only when
+no other pool, running or away, has another language.
+
+The models of a pool:
+
+| Live workers | Pool | Models |
+|---|---|---|
+| At least one | any | Those every live worker of the pool has |
+| None | `name` | None: the pool is away. It is never chosen, and `GET /v1/capabilities` does not show it |
+| None | `name:on_demand` | Those its last worker registered, however long ago; the job waits for the machine. A pool that never had a worker is passed over |
+
+The last worker of a pool is the newest one that served this inference pool alone; only when there is
+none, the newest that served it among others. So a worker that helps out with another pool's jobs does
+not stand for that pool.
+
+A pool that is away is expected back. A request that another pool can run goes there. One that no
+running pool can run, but the away pool could with the models of its last worker, gets 503
+`not_ready` (retry later), not a 422. Remove a pool that is gone for good from `INFERENCE_POOLS`.
+
+The chosen pool is stored as the plan's `pool` (`plan.pool` of `GET /v1/jobs/{id}`). The media worker
+hands the job over to it, admission counts the job's audio against its ceiling, and retries stay in
+it; a plan without one means `inference`. A job is never moved to another pool by itself: work for a
+pool whose workers do not come back waits until another worker claims from that pool too
+([A GPU machine](../operators/gpu-machine.md#a-pool-of-its-own)).
+
+When no pool can run a request, the refusal is the one that the models of all pools together would give.
+If together they would do (the recogniser is in one pool, the required aligner in another), it is
+that of the pool that lacks the least (an aligner or a diarizer rather than the recogniser or the
+language), with `details.reason: no_single_pool`.
 
 ### Refusals at submit
 
@@ -114,10 +171,10 @@ Every choice keeps its reason (`pin`, `deployment[0]`, `tier`, ...) in the plan,
 |---|---|---|
 | 422 | `unsupported_language` | No available recogniser covers the language or a candidate, or a pinned one does not |
 | 422 | `language_detection_unavailable` | `language_candidates` or `code_switching: segments` and no available recogniser detects the language (among the candidates). Added in 0.2.0 |
-| 422 | `model_unavailable` | A pinned model is unknown or not available on every live worker |
+| 422 | `model_unavailable` | A pinned model is unknown or not available in any pool, or the models are in different pools (`details.reason: no_single_pool`, also with the other codes) |
 | 422 | `alignment_unavailable` | `word_timings=required` and no aligner covers the language |
 | 422 | `diarization_unavailable` | `diarization=required` and no diarizer is available |
-| 503 | `not_ready` | No inference worker is live |
+| 503 | `not_ready` | No inference worker is live, and no pool on demand had one; or only a pool that is away could run the request |
 
 ## Capabilities
 
@@ -125,15 +182,15 @@ Every choice keeps its reason (`pin`, `deployment[0]`, `tier`, ...) in the plan,
 the languages with the recognisers and aligners that cover each, whether detection can answer
 with each, and its `word_unit` (the coverage table, `registry/coverage.py`; the same table for
 the built-in catalogue is [Language coverage](../operators/language-coverage.md)), whether diarization is
-available, the pools with their live workers, and the upload limits. A client can see before
+available, the pools with their live workers (`available: on_demand` for one without any whose last
+worker's models are known), and the upload limits. A client can see before
 submitting that a language has no aligner on this deployment. `GET /v1/models` lists the
-available models with their full entries, licences included.
+available models with their full entries, licences included, and the `pools` that can run each.
 
 ## What is not built yet
 
-Not part of the current release: remote engines and the processing policy that would allow
-them, fallbacks to another model after a stage fails, per-language pins
-(`models.recognition` as a map), and pools per device (for example a GPU pool and a CPU pool chosen by the planner).
+Not part of the current release: fallbacks to another model after a stage fails, and per-language
+pins (`models.recognition` as a map).
 
 ## What's next
 

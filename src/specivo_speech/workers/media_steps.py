@@ -4,7 +4,8 @@ outcomes, an output into the blob store.
 - ``copy_in``: the input's content into the job's scratch directory, a stop request
   ending the copy between chunks; missing content is ``SourceMissing``.
 - ``run_tools``: run the job's tool work; a refusal of a crashed tool is logged with
-  the file's checksum (a decoder bug the file may exploit), a tool killed from outside
+  the file's checksum (a decoder bug the file may exploit), one killed for passing a limit
+  is recorded in the audit log (``media.tool_killed``), a tool killed from outside
   is retried once (``ToolKilled``), killed again ``media_failed``; a stop request
   stops the job.
 - ``store_output``: a checked output as a new file's blob under the tenant's keys.
@@ -20,12 +21,13 @@ from pathlib import Path
 
 from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, StoredBlob, TenantBlobs
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused, SourceMissing, ToolKilled
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.runner import ToolFailed, ToolStopped
 from specivo_speech.store.engine import begin
-from specivo_speech.store.repos import job_events
+from specivo_speech.store.repos import audit, job_events
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.workers.supervisor import StopSignal
 
@@ -66,11 +68,24 @@ def run_tools[T](job: JobRow, source: FileRow, work: Callable[[], T], stop: Stop
                 source.sha256,
                 exc.detail,
             )
+        if exc.limit is not None:
+            _audit_killed(job, exc.limit)
         raise
     except ToolFailed as exc:  # ``signal``: killed from outside
         if killed_last_time(job):
             raise MediaRefused("media_failed", "a tool was killed again") from exc
         raise ToolKilled("a media tool was killed from outside") from exc
+
+
+def _audit_killed(job: JobRow, limit: str) -> None:
+    """The audit row of a tool killed for passing ``limit``. A row that cannot be written is
+    logged: the job's outcome is the refusal either way."""
+    tenant = TenantContext(job.tenant_id)
+    try:
+        with begin(tenant) as conn:
+            audit.record_tool_killed(conn, tenant, job.id, limit)
+    except Exception as exc:
+        log.warning("Job %s: no audit row for a killed media tool: %s", job.id, safe_error(exc))
 
 
 def killed_last_time(job: JobRow) -> bool:
@@ -94,9 +109,9 @@ class StoredOutput:
     blob: StoredBlob
 
 
-def store_output(blobs: TenantBlobs, path: Path) -> StoredOutput:
-    """``path`` as the content of a new file (its id made here)."""
-    file_id = new_id()
+def store_output(blobs: TenantBlobs, path: Path, file_id: uuid.UUID | None = None) -> StoredOutput:
+    """``path`` as the content of a new file (its id made here when not given)."""
+    file_id = file_id or new_id()
     key = blob_keys.file_content(blobs.tenant, file_id)
     with path.open("rb") as content:
         stored = blobs.put(key, content)

@@ -1,0 +1,33 @@
+# Overlay on compose.yml for deploy/cpu-server.
+# Prometheus joins each service's own metrics network, speech_metrics_<service>
+# (SPEECH_METRICS_NETWORKS sets the prefix: the deployment's value), and scrapes
+# targets/cpu-server.yml. Start the deployment first, then:
+#   docker compose -f deploy/observability/compose.yml \
+#     -f deploy/observability/profiles/cpu-server.yml -p speech-observability up -d
+services:
+  prometheus:
+    volumes:
+      - ./targets/cpu-server.yml:/etc/prometheus/targets/cpu-server.yml:ro
+    networks:
+      - metrics_api
+      - metrics_realtime
+      - metrics_daemon
+      - metrics_media
+      - metrics_housekeeper
+
+networks:
+  metrics_api:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_api
+  metrics_realtime:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_realtime
+  metrics_daemon:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_daemon
+  metrics_media:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_media
+  metrics_housekeeper:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-speech_metrics}_housekeeper

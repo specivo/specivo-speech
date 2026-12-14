@@ -40,13 +40,11 @@ from typing import Any, NoReturn
 
 from sqlalchemy import Connection
 
-from specivo_speech.blob import keys as blob_keys
 from specivo_speech.blob.base import BlobNotFound, BlobStore, TenantBlobs
-from specivo_speech.core import pools
+from specivo_speech.core import pools, webhook_events
 from specivo_speech.core.errors import SourceMissing
 from specivo_speech.core.ids import id_time, new_id
-from specivo_speech.core.retention import stored_secs
-from specivo_speech.core.settings import load_engine_settings
+from specivo_speech.core.settings import load_engine_settings, load_remote_settings
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.engines import recognition_audio
 from specivo_speech.pipeline import planner
@@ -59,14 +57,14 @@ from specivo_speech.store.repos import files, job_events, jobs, outbox, transcri
 from specivo_speech.store.repos.transcripts import NewTranscript
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
-from specivo_speech.transcript import build, storage, v1
-from specivo_speech.workers import inference
+from specivo_speech.transcript import build
+from specivo_speech.workers import inference, remote_job
 from specivo_speech.workers.steps import LostClaim, hand_over, input_file, release_source, remove_quietly
+from specivo_speech.workers.steps import write_transcript as _write_transcript
 from specivo_speech.workers.supervisor import StopSignal
 
 log = logging.getLogger("daemon.job")
 
-TRANSCRIPT_FORMAT_VERSION = v1.VERSION
 
 __all__ = ["LostClaim", "Settings", "process"]
 
@@ -128,31 +126,11 @@ def _source(blobs: TenantBlobs, file: FileRow, stop: StopSignal, *, copy: bool) 
         yield path
 
 
-def _write_transcript(job: JobRow, blobs: TenantBlobs, document: dict[str, Any]) -> NewTranscript:
-    """Store the document as a blob (atomically); the row is written later."""
-    transcript_id = uuid.UUID(document["id"])
-    key = blob_keys.transcript(blobs.tenant, transcript_id)
-    encoded = storage.encode(document)
-    stored = blobs.put_bytes(key, encoded.content)
-    return NewTranscript(
-        id=transcript_id,
-        job_id=job.id,
-        blob_key=key,
-        size=stored.size,
-        sha256=stored.sha256,
-        json_bytes=encoded.json_bytes,
-        format_version=TRANSCRIPT_FORMAT_VERSION,
-        languages=[lang["code"] for lang in document["languages"]],
-        duration_ms=document["source"]["duration_ms"],
-        segment_count=document["stats"]["segment_count"],
-        keep_secs=stored_secs(job.request, "transcript_days"),
-    )
-
-
 def _finish(
     conn: Connection, job: JobRow, worker_id: uuid.UUID, transcript: NewTranscript, facts: dict[str, Any]
-) -> None:
+) -> Usage:
     """The job's one finishing transaction: result, transcript row, usage, outbox, event.
+    Returns the usage record, which the caller counts after the commit.
 
     The job's update comes first: when the job is no longer ours (handed on, or deleted
     meanwhile) nothing else is written, and no foreign key error hides that.
@@ -164,27 +142,25 @@ def _finish(
     if facts.get("warnings"):
         jobs.set_warnings(conn, tenant, job.id, facts["warnings"])
     transcripts.create(conn, tenant, transcript)
-    usage.add(
-        conn,
-        tenant,
-        Usage(
-            kind="transcription",
-            key_id=job.key_id,
-            job_id=job.id,
-            model_id=facts["model"],
-            audio_ms=transcript.duration_ms or 0,
-            compute_ms=int(facts["transcribe_secs"] * 1000),
-            device=facts["device"],
-        ),
+    used = Usage(
+        kind=pools.TRANSCRIPTION,
+        key_id=job.key_id,
+        job_id=job.id,
+        model_id=facts["model"],
+        audio_ms=transcript.duration_ms or 0,
+        compute_ms=int(facts["transcribe_secs"] * 1000),
+        device=facts["device"],
     )
+    usage.add(conn, tenant, used)
     outbox.add(
         conn,
         tenant,
-        event_type="job.succeeded",
+        event_type=webhook_events.JOB_SUCCEEDED,
         subject_id=job.id,
-        payload={"job_id": str(job.id), "transcript_id": str(transcript.id)},
+        payload=webhook_events.transcribed(job.id, transcript.id),
     )
     job_events.add(conn, tenant, job.id, "succeeded", {"transcript_id": str(transcript.id)})
+    return used
 
 
 def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, stop: StopSignal | None = None) -> None:
@@ -212,13 +188,14 @@ def process(job: JobRow, manager: Any, worker_id: uuid.UUID, store: BlobStore, s
     transcript = _write_transcript(job, blobs, document)
     try:
         with begin(tenant) as conn:
-            _finish(conn, job, worker_id, transcript, outcome.facts)
+            used = _finish(conn, job, worker_id, transcript, outcome.facts)
     except BaseException as exc:
         if commit_outcome_unknown(exc):
             log.warning("Job %s: the connection broke while finishing; transcript %s kept", job.id, transcript.id)
         else:
             remove_quietly(blobs, transcript.blob_key)
         raise
+    used.count_processed(tenant)
     inference.drop_work(blobs, job.id)
     release_source(blobs, job, file, Settings.of(job).source_retention)
     log.info(
@@ -279,6 +256,7 @@ def _audio_ref(audio: _Audio) -> AudioRef:
 def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | None) -> _Outcome:
     """The job's stages through the runner (the model is loaded inside, untimed)."""
     job_plan = Plan.from_json(job.row.plan)
+    manager = _bound(job.row, job_plan, manager)
     planned = inference.stages(job_plan, manager, _audio_ref(audio), vad_options(), detection_policy())
     result = inference.run(job, planned, _audio_ref(audio), scratch, getattr(manager, "device", ""))
     record = result.record(StageName.RECOGNITION)
@@ -302,6 +280,7 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
         "transcribe_secs": round(transcribe_secs, 3),
         "device": manager.device,
         "warnings": warnings,
+        **_remote_facts(manager),
     }
     output = build.Output(
         segments=segments,
@@ -312,6 +291,17 @@ def _recognise(job: inference.Job, manager: Any, audio: _Audio, scratch: Path | 
         stage_fields={"language_id": _language_id_fields(job_plan, detection)},
     )
     return _Outcome(plan=job_plan, language=language, output=output, transcribe_secs=transcribe_secs, facts=facts)
+
+
+def _bound(job: JobRow, job_plan: Plan, manager: Any) -> Any:
+    """The pool as this job sees it: with its remote models' adapters (``remote_job``)."""
+    return remote_job.bind(job, job_plan, manager, load_remote_settings)
+
+
+def _remote_facts(manager: Any) -> dict[str, Any]:
+    """The job's result: what each remote engine was sent (none: nothing)."""
+    summary = manager.remote_usage() if isinstance(manager, remote_job.JobPool) else []
+    return {"remote_usage": summary} if summary else {}
 
 
 def _language_id_fields(job_plan: Plan, detection: Detection | None) -> dict[str, Any]:

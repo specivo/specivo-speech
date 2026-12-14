@@ -26,7 +26,10 @@ from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import files, job_events, jobs
 from specivo_speech.store.rows import JobRow
 from tests import helpers
-from tests.conftest import TEST_PG_HOST, TEST_PG_PORT, Tenant
+from tests.conftest import Tenant, database_env
+
+# Also run through PgBouncer (make test-pgbouncer).
+pytestmark = pytest.mark.pgbouncer
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,11 +46,7 @@ class Daemons:
         env = {
             **os.environ,
             "ENVIRONMENT": "development",
-            "POSTGRES_HOST": TEST_PG_HOST,
-            "POSTGRES_PORT": str(TEST_PG_PORT),
-            "POSTGRES_USER": "transcribe",
-            "POSTGRES_PASSWORD": "devpassword",
-            "POSTGRES_DB": "transcribe",
+            **database_env(),
             "MIGRATE_ON_START": "false",
             "DEVICE": "cpu",
             "BLOB_LOCAL_DIR": str(self.data / "blobs"),
@@ -116,7 +115,12 @@ def _submit(tenant: Tenant, data: Path) -> uuid.UUID:
             conn,
             tenant.context,
             jobs.NewJob(
-                id=new_id(), request=request, plan=helpers.plan_of(request), input_file_id=file_id, pool="inference"
+                id=new_id(),
+                request=request,
+                plan=helpers.plan_of(request),
+                input_file_id=file_id,
+                pool="inference",
+                trace_parent=None,
             ),
         ).id
 
@@ -214,6 +218,7 @@ def test_sigterm_lets_a_short_job_finish(north: Tenant, daemons: Daemons) -> Non
     assert (job.status, job.handbacks, job.attempts) == ("succeeded", 0, 0)
 
 
+@pytest.mark.listen
 def test_an_idle_daemon_wakes_on_notify_and_stops_at_once(north: Tenant, daemons: Daemons) -> None:
     """Polling every 60 s: only the notification can make the pick-up fast."""
     proc = daemons.start(QUEUE_POLL_SECS="60")

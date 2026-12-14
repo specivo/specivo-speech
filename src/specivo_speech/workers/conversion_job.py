@@ -1,8 +1,9 @@
 """A conversion job, run by a worker of the ``media`` pool from start to end.
 
 The worker copies the input into a scratch directory of the job's own, converts it as
-the job's request says (``request.conversion``, see ``core.conversions``) and checks
-every output (``media.convert``: format, decoded duration, expected duration). Then,
+the job's request says (``request.conversion``, see ``core.conversions``) once its probe
+shows that the outputs fit in the tenant's storage (``workers.output_room``), and checks every
+output (``media.convert``: format, decoded duration, expected duration). Then,
 in one transaction: the job's result (conditional on the job still being ours), the
 outputs as files (``role: converted``, ``derived_from`` the input, under the tenant's
 keys), the probe on the input when it had none, a usage record, the ``job.succeeded``
@@ -26,22 +27,24 @@ import logging
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from specivo_speech.blob.base import BlobStore, TenantBlobs
-from specivo_speech.core import conversions, timemap
+from specivo_speech.core import conversions, output_sizes, pools, timemap, webhook_events
 from specivo_speech.core.errors import InvalidJobRequest, MediaRefused, SourceMissing
 from specivo_speech.core.retention import stored_secs
 from specivo_speech.core.tenant import TenantContext
 from specivo_speech.media.convert import Converted, convert
-from specivo_speech.media.policy import MediaPolicy
+from specivo_speech.media.policy import Hooks, MediaPolicy
 from specivo_speech.media.room import require_room
 from specivo_speech.store.engine import begin, commit_outcome_unknown
 from specivo_speech.store.repos import files, job_events, jobs, outbox, usage
 from specivo_speech.store.repos.usage import Usage
 from specivo_speech.store.rows import FileRow, JobRow
 from specivo_speech.workers.media_steps import StoredOutput, copy_in, run_tools, store_output
+from specivo_speech.workers.output_room import OutputRoom
 from specivo_speech.workers.steps import LostClaim, input_file, job_scratch, release_source, remove_quietly, set_stage
 from specivo_speech.workers.supervisor import StopSignal
 
@@ -130,27 +133,25 @@ def _finish(job: JobRow, worker_id: uuid.UUID, done: _Done) -> None:
                     keep_secs=stored_secs(job.request, "output_days"),
                 ),
             )
-        usage.add(
-            conn,
-            tenant,
-            Usage(
-                kind="conversion",
-                key_id=job.key_id,
-                job_id=job.id,
-                audio_ms=sum(out.info.duration_ms or 0 for out in converted.outputs),
-                compute_ms=int(converted.tool_secs * 1000),
-                device="cpu",
-            ),
+        used = Usage(
+            kind=pools.CONVERSION,
+            key_id=job.key_id,
+            job_id=job.id,
+            audio_ms=sum(out.info.duration_ms or 0 for out in converted.outputs),
+            compute_ms=int(converted.tool_secs * 1000),
+            device="cpu",
         )
+        usage.add(conn, tenant, used)
         ids = result["output_file_ids"]
         outbox.add(
             conn,
             tenant,
-            event_type="job.succeeded",
+            event_type=webhook_events.JOB_SUCCEEDED,
             subject_id=job.id,
-            payload={"job_id": str(job.id), "output_file_ids": ids},
+            payload=webhook_events.outputs_made(job.id, ids),
         )
         job_events.add(conn, tenant, job.id, "succeeded", {"output_file_ids": ids})
+    used.count_processed(tenant)
 
 
 def _store_all(blobs: TenantBlobs, converted: Converted) -> list[StoredOutput]:
@@ -174,9 +175,13 @@ class _Work:
     directory: Path
     request: Request
 
-    def convert(self, policy: MediaPolicy, stop: StopSignal) -> Converted:
+    def convert(self, worker_id: uuid.UUID, policy: MediaPolicy, stop: StopSignal) -> Converted:
+        options = self.request.options
+        estimate = partial(output_sizes.conversion_bytes, options)
+        room = OutputRoom(self.job, worker_id, self.source, policy, estimate, options.stream)
+
         def run() -> Converted:
-            return convert(self.directory / "input", self.directory, self.request.options, policy, stop.is_set)
+            return convert(self.directory / "input", self.directory, options, policy, Hooks(stop.is_set, room))
 
         return run_tools(self.job, self.source, run, stop)
 
@@ -197,7 +202,7 @@ def process(job: JobRow, worker_id: uuid.UUID, store: BlobStore, policy: MediaPo
     with job_scratch(store.scratch_dir, job.id) as work:
         require_room(work, source.bytes or 0)  # the outputs: ``media.convert``, once probed
         copy_in(blobs, source, work / "input", policy.max_input_bytes, stop)
-        converted = _Work(job, source, work, request).convert(policy, stop)
+        converted = _Work(job, source, work, request).convert(worker_id, policy, stop)
         # Finishing: a lost lease or a cancel stops it here, before anything is stored.
         stop.finishing.set()
         stop.check_finishing()

@@ -70,6 +70,7 @@ def test_only_the_hash_is_stored(north: Tenant) -> None:
     assert keys.generate_key() != keys.generate_key()
 
 
+@pytest.mark.both_dialects
 def test_a_prefix_collision_makes_a_new_key(north: Tenant, monkeypatch) -> None:
     taken = _new_key(north, ["read"], name="first")
     fresh = keys.generate_key()

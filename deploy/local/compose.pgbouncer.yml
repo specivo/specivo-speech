@@ -1,0 +1,158 @@
+# Overlay: PgBouncer in front of the database, the bundled one or your own:
+#
+#   docker compose -f compose.yml [-f compose.postgres.yml] -f compose.pgbouncer.yml up -d
+#
+# (or COMPOSE_FILE in .env; this file comes last). Every service but migrate connects
+# to PgBouncer (postgresql://pgbouncer:6432/DATABASE_NAME) with DATABASE_POOLER set to its
+# pool mode; migrate keeps its direct route (DATABASE_URL, or MIGRATION_DATABASE_URL when
+# set), migrates, grants the roles and writes PgBouncer's auth_file, a SCRAM verifier per role
+# (`roles grant --create --pgbouncer-userlist`), into the volume pgbouncer_auth. PgBouncer
+# starts after it and checks the roles' passwords against that file (auth_type
+# scram-sha-256), then logs in to the server with the same SCRAM secret: no password is
+# stored in clear and none is given to PgBouncer. Whenever migrate rewrites the file
+# (every `up`; new verifiers after `roles grant --rotate`), PgBouncer reloads it by itself
+# (its start script checks the file every 5 s and sends it SIGHUP).
+#
+# Settings (.env):
+#   DATABASE_NAME                  the database's name on the server (default speech); PgBouncer
+#                                  serves this one database under the same name, nothing else.
+#   PGBOUNCER_POOL_MODE            transaction (default) or session. In transaction mode the
+#                                  daemons poll for new jobs every QUEUE_POLL_SECS (no LISTEN).
+#   PGBOUNCER_DB_HOST/_DB_PORT     the server (default postgres:5432, the bundled one); your own
+#                                  must be reachable from db_net.
+#   PGBOUNCER_POOL_SIZE            server connections per role (default 10);
+#   PGBOUNCER_MAX_CLIENT_CONN      client connections in all (default 500).
+#   PGBOUNCER_SERVER_TLS_SSLMODE   TLS to the server, required: verify-full for a database on
+#                                  another host, disable only for the bundled one
+#                                  (compose.postgres.yml, on this project's internal network).
+#   PGBOUNCER_SERVER_TLS_CA_FILE   the authorities verify-full checks against (default: the
+#                                  image's system bundle); mount a private CA's file yourself.
+#   PGBOUNCER_CLIENT_TLS_SSLMODE   TLS from the clients: disable (default: they are on this
+#                                  project's internal networks) or require, with
+#   PGBOUNCER_CLIENT_TLS_KEY_FILE / _CERT_FILE   the key and certificate PgBouncer presents
+#                                  (mount them yourself, the key readable by uid 10005 only).
+#                                  Needed when clients come from another host, e.g. the GPU
+#                                  pool (gpu-vm/compose.pool.yml) through a published port:
+#                                  publish 6432 on a private address only, and give that pool
+#                                  DATABASE_URL=postgresql://<this host>:<port>/<DATABASE_NAME>
+#                                  with sslmode=verify-full (its default) and DATABASE_POOLER.
+#
+# pgbouncer.ini is this file's own (written by the entry point below): one database, no wildcard, no auth_user,
+# no admin or stats users, no Unix socket; the image's entry point is not used. PgBouncer runs
+# as uid 10005 on a read-only root.
+# The daemon and the media worker reach PgBouncer on internal networks of their own
+# (daemon_db, media_db), never the database's network: a database on another host then needs no
+# route from them.
+# edoburu/pgbouncer:v1.26.1-p0 (PgBouncer 1.26.1), pinned by the multi-platform index digest;
+# to update: `docker buildx imagetools inspect edoburu/pgbouncer:<tag>`.
+x-pooled: &pooled
+  DATABASE_URL: postgresql://pgbouncer:6432/${DATABASE_NAME:-speech}
+  DATABASE_POOLER: ${PGBOUNCER_POOL_MODE:-transaction}
+
+services:
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.26.1-p0@sha256:488422e38cff912895d0d65d8963fcd306e6ac589a724398b6eb8e294e94d624
+    user: "10005:10005"
+    # Writes this file's own pgbouncer.ini into the tmpfs (the values filled in by compose),
+    # then runs PgBouncer, reloaded (SIGHUP) whenever the auth_file is replaced; SIGTERM is
+    # passed on. The image's own entry point is not used.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        cat > /etc/pgbouncer/pgbouncer.ini <<'EOF'
+        [databases]
+        ${DATABASE_NAME:-speech} = host=${PGBOUNCER_DB_HOST:-postgres} port=${PGBOUNCER_DB_PORT:-5432} dbname=${DATABASE_NAME:-speech}
+
+        [pgbouncer]
+        listen_addr = 0.0.0.0
+        listen_port = 6432
+        unix_socket_dir =
+        auth_type = scram-sha-256
+        auth_file = /data/pgbouncer/userlist.txt
+        admin_users =
+        stats_users =
+        pool_mode = ${PGBOUNCER_POOL_MODE:-transaction}
+        default_pool_size = ${PGBOUNCER_POOL_SIZE:-10}
+        max_client_conn = ${PGBOUNCER_MAX_CLIENT_CONN:-500}
+        ; the service prepares no statements (psycopg's prepare_threshold is off)
+        max_prepared_statements = 0
+        server_reset_query = DISCARD ALL
+        server_tls_sslmode = ${PGBOUNCER_SERVER_TLS_SSLMODE:?set PGBOUNCER_SERVER_TLS_SSLMODE (verify-full; disable only for the bundled PostgreSQL)}
+        server_tls_ca_file = ${PGBOUNCER_SERVER_TLS_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
+        client_tls_sslmode = ${PGBOUNCER_CLIENT_TLS_SSLMODE:-disable}
+        client_tls_key_file = ${PGBOUNCER_CLIENT_TLS_KEY_FILE:-}
+        client_tls_cert_file = ${PGBOUNCER_CLIENT_TLS_CERT_FILE:-}
+        EOF
+        auth=/data/pgbouncer/userlist.txt
+        pgbouncer /etc/pgbouncer/pgbouncer.ini &
+        pid=$$!
+        trap 'kill -TERM "$$pid"' TERM INT
+        seen=$$(stat -c %i.%Y "$$auth" 2>/dev/null)
+        while kill -0 "$$pid" 2>/dev/null; do
+          sleep 5 & wait $$!
+          now=$$(stat -c %i.%Y "$$auth" 2>/dev/null)
+          if [ "$$now" != "$$seen" ]; then
+            seen=$$now
+            kill -HUP "$$pid"
+          fi
+        done
+        wait "$$pid"
+    command: []
+    read_only: true
+    tmpfs:
+      - /etc/pgbouncer:size=1m,mode=0700,uid=10005,gid=10005
+    volumes:
+      - pgbouncer_auth:/data/pgbouncer:ro
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    networks: [db_net, daemon_db, media_db]
+    healthcheck:
+      # -U and -d given: uid 10005 has no passwd entry for pg_isready to take a default from.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432", "-U", "healthcheck", "-d", "${DATABASE_NAME:-speech}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  migrate:
+    command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create --pgbouncer-userlist /data/pgbouncer/userlist.txt"]
+    volumes:
+      - pgbouncer_auth:/data/pgbouncer
+
+  api:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+  realtime:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+  daemon:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+  media:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+  housekeeper:
+    environment: *pooled
+    depends_on:
+      pgbouncer: {condition: service_healthy}
+
+volumes:
+  pgbouncer_auth:
+
+networks:
+  # PgBouncer's own internal networks towards the inference daemon and the media worker.
+  daemon_db: !override
+    internal: true
+  media_db: !override
+    internal: true

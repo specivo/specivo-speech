@@ -31,6 +31,10 @@ Rules:
   index writes); ``jobs`` keeps free space on each page for them (fillfactor 85). The
   lease sweep reads the small partial index ``ix_jobs_running`` and filters.
 - Constraint and index names follow ``NAMING_CONVENTION``; long ones are named by hand.
+
+The shared ``MetaData`` and column helpers are in ``store.tables_base``; the outbound tables
+(webhooks, fetch by URL) in ``store.tables_outbound``. Both are re-exported here: import
+every table from this module.
 """
 
 from __future__ import annotations
@@ -41,12 +45,10 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
-    ForeignKey,
     ForeignKeyConstraint,
     Identity,
     Index,
     Integer,
-    MetaData,
     PrimaryKeyConstraint,
     SmallInteger,
     Table,
@@ -57,45 +59,29 @@ from sqlalchemy import (
     text,
 )
 
-from specivo_speech.store.types import BigInt, JSONType, UTCDateTime, utcnow
+from specivo_speech.core.audit_actors import ACTOR_KINDS
+from specivo_speech.store.tables_base import NAMING_CONVENTION as NAMING_CONVENTION
+from specivo_speech.store.tables_base import TENANT
+from specivo_speech.store.tables_base import check_in as _in
+from specivo_speech.store.tables_base import created_at_column as _created_at
+from specivo_speech.store.tables_base import metadata as metadata
+from specivo_speech.store.tables_base import tenant_fk as _tenant_fk
+from specivo_speech.store.tables_base import updated_at_column as _updated_at
+from specivo_speech.store.tables_base import uuid_column as _uuid
 
-NAMING_CONVENTION = {
-    "ix": "ix_%(table_name)s_%(column_0_N_name)s",
-    "uq": "uq_%(table_name)s_%(column_0_N_name)s",
-    "ck": "ck_%(table_name)s_%(constraint_name)s",
-    "fk": "fk_%(table_name)s_%(column_0_N_name)s_%(referred_table_name)s",
-    "pk": "pk_%(table_name)s",
-}
-
-metadata = MetaData(naming_convention=NAMING_CONVENTION)
-
-TENANT = {"tenant_scoped": True}
+# The outbound tables live in their own module (this one stays readable); re-exported here.
+from specivo_speech.store.tables_outbound import DELIVERY_STATUSES as DELIVERY_STATUSES
+from specivo_speech.store.tables_outbound import FETCH_STATUSES as FETCH_STATUSES
+from specivo_speech.store.tables_outbound import deployment_vendor_credentials as deployment_vendor_credentials
+from specivo_speech.store.tables_outbound import url_fetches as url_fetches
+from specivo_speech.store.tables_outbound import vendor_credentials as vendor_credentials
+from specivo_speech.store.tables_outbound import webhook_deliveries as webhook_deliveries
+from specivo_speech.store.tables_outbound import webhook_endpoints as webhook_endpoints
+from specivo_speech.store.tables_outbound import webhook_send_buckets as webhook_send_buckets
+from specivo_speech.store.types import BigInt, JSONType, UTCDateTime, db_role_default, utcnow
 
 JOB_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
 FINISHED_STATUSES = ("succeeded", "failed", "cancelled")
-
-
-def _in(column: str, values: tuple[str, ...]) -> str:
-    listed = ", ".join(f"'{v}'" for v in values)
-    return f"{column} IN ({listed})"
-
-
-def _uuid(name: str, *, nullable: bool = True, primary_key: bool = False) -> Column:
-    return Column(name, Uuid(as_uuid=True), nullable=nullable and not primary_key, primary_key=primary_key)
-
-
-def _created_at() -> Column:
-    # No default: the repositories set it (the id's time; see the "Time" rule above), so
-    # an insert that forgets it fails instead of taking the database clock.
-    return Column("created_at", UTCDateTime(), nullable=False)
-
-
-def _updated_at() -> Column:
-    return Column("updated_at", UTCDateTime(), nullable=False, server_default=utcnow())
-
-
-def _tenant_fk() -> Column:
-    return Column("tenant_id", Uuid(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False)
 
 
 tenants = Table(
@@ -143,6 +129,8 @@ api_keys = Table(
     _created_at(),
     Column("last_used_at", UTCDateTime(), nullable=True),
     Column("revoked_at", UTCDateTime(), nullable=True),
+    # The key may send audio to remote engines (within its tenant's policy); added in 0.4.0.
+    Column("remote_allowed", Boolean, nullable=False, server_default=text("false")),
     UniqueConstraint("key_hash"),
     UniqueConstraint("prefix"),
     UniqueConstraint("tenant_id", "id"),
@@ -179,6 +167,8 @@ files = Table(
     # The ``expires_at`` a ``file.expiring`` event was written for (added in 0.3.0): an
     # expiry moved later gets a new notice.
     Column("expiry_notice_for", UTCDateTime(), nullable=True),
+    # False: the client asked for no ``file.expiring`` event about this file (added in 0.4.0).
+    Column("notify_before_expiry", Boolean, nullable=False, server_default=text("true")),
     UniqueConstraint("tenant_id", "id"),
     ForeignKeyConstraint(
         ["tenant_id", "derived_from_id"],
@@ -243,7 +233,7 @@ jobs = Table(
     Column("type", Text, nullable=False),
     Column("status", Text, nullable=False, server_default=text("'queued'")),
     Column("stage", Text, nullable=True),
-    # The worker pool that runs the job (inference, media, ...); workers claim only
+    # The worker pool that runs the job (media, or an inference pool); workers claim only
     # their configured pools.
     Column("pool", Text, nullable=False, server_default=text("'media'")),
     Column("priority", SmallInteger, nullable=False, server_default=text("5")),
@@ -289,6 +279,13 @@ jobs = Table(
     # default endpoint, else every subscribed one. No foreign key: a deleted endpoint
     # leaves the id, and the job's events then go nowhere. Never queried: no index.
     _uuid("webhook_endpoint_id"),
+    # What the job's outputs are expected to take in the blob store (added in 0.4.0; a
+    # conversion or an edit, core.output_sizes). Counted against ``storage_gb`` while the
+    # job is open: nothing has to release it. Null: the job writes no stored file.
+    Column("reserved_bytes", BigInt, nullable=True),
+    # Set on the queued jobs of a tenant when it is suspended, cleared when it is activated
+    # (added in 0.4.0; store.repos.parking). A parked job is not in ix_jobs_claim.
+    Column("parked_at", UTCDateTime(), nullable=True),
     UniqueConstraint("tenant_id", "id"),
     # Purge deletes a tenant's jobs before its keys: NO ACTION, no index on key_id.
     ForeignKeyConstraint(
@@ -365,13 +362,13 @@ JOBS_STORAGE_DDL = (
     "ALTER TABLE jobs SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02, autovacuum_vacuum_threshold = 1000)"
 )
 # A pool name is a plain identifier: part of the notification channel speech_jobs_<pool>
-# (core.settings.POOL_NAME_PATTERN). PostgreSQL only; the length check above is portable.
+# (core.pools.POOL_NAME_PATTERN). PostgreSQL only; the length check above is portable.
 JOBS_POOL_NAME_DDL = "ALTER TABLE jobs ADD CONSTRAINT ck_jobs_pool_name CHECK (pool ~ '^[a-z][a-z0-9_]{0,39}$')"
 event.listen(jobs, "after_create", DDL(JOBS_STORAGE_DDL).execute_if(dialect="postgresql"))
 event.listen(jobs, "after_create", DDL(JOBS_POOL_NAME_DDL).execute_if(dialect="postgresql"))
 
-# The claim: WHERE status = 'queued' AND pool IN (:pools) AND run_after <= now()
-# ORDER BY priority DESC, id. run_after is a key column so that jobs waiting for a
+# The claim: WHERE status = 'queued' AND parked_at IS NULL AND pool IN (:pools)
+# AND run_after <= now() ORDER BY priority DESC, id. run_after is a key column so that jobs waiting for a
 # retry are skipped inside the index (no heap visit); it costs no HOT update, since
 # run_after only changes together with status.
 Index(
@@ -380,8 +377,16 @@ Index(
     jobs.c.priority.desc(),
     jobs.c.run_after,
     jobs.c.id,
-    postgresql_where=text("status = 'queued'"),
-    sqlite_where=text("status = 'queued'"),
+    postgresql_where=text("status = 'queued' AND parked_at IS NULL"),
+    sqlite_where=text("status = 'queued' AND parked_at IS NULL"),
+)
+# The parked jobs: what activating a tenant returns to the queue, and the rest of the
+# operator's count of queued jobs.
+Index(
+    "ix_jobs_parked",
+    jobs.c.tenant_id,
+    postgresql_where=text("status = 'queued' AND parked_at IS NOT NULL"),
+    sqlite_where=text("status = 'queued' AND parked_at IS NOT NULL"),
 )
 
 job_events = Table(
@@ -467,9 +472,9 @@ workers = Table(
     _uuid("current_job_id"),
     Column("started_at", UTCDateTime(), nullable=False, server_default=utcnow()),
     Column("heartbeat_at", UTCDateTime(), nullable=False, server_default=utcnow()),
-    # The audio encoders of the conversion presets that this worker's ffmpeg has, found
-    # at its start (``core.conversions.PRESET_ENCODERS``); null: not checked (no media
-    # pool, an older release, or the check failed). Added in 0.3.0.
+    # What this worker's ffmpeg has for the conversion presets, found at its start: the
+    # encoders it has, and ``-<muxer>`` for each muxer it lacks (``core.conversions``). Null:
+    # not checked (no media pool, an older release, or the check failed). Added in 0.3.0.
     Column("encoders", JSONType, nullable=True),
     CheckConstraint(_in("kind", ("inference", "media", "housekeeper", "realtime", "local")), name="kind"),
     CheckConstraint(
@@ -499,9 +504,29 @@ usage_records = Table(
     Column("cost_micros", BigInt, nullable=True),
     Column("currency", Text, nullable=True),
     Column("cost_estimated", Boolean, nullable=False, server_default=text("false")),
+    # A remote call's id at the vendor (added in 0.4.0).
+    Column("vendor_request_id", Text, nullable=True),
+    Column("call_failed", Boolean, nullable=False, server_default=text("false")),
     CheckConstraint(_in("location", ("local", "remote")), name="location"),
+    CheckConstraint("vendor_request_id IS NULL OR length(vendor_request_id) <= 128", name="vendor_request_id_length"),
     CheckConstraint("currency IS NULL OR length(currency) = 3", name="currency"),
-    Index("ix_usage_records_tenant_id_at", "tenant_id", "at"),
+    # All the audio quotas' sums read (``repos.consumption``): the table is not touched.
+    Index("ix_usage_records_tenant_id_at_kind_audio_ms", "tenant_id", "at", "kind", "audio_ms"),
+    info=TENANT,
+)
+
+# The audio of recognize calls in flight (added in 0.4.0), only for a tenant with a
+# ``recognize_seconds_per_day`` quota: written once a call's length is known, replaced by its
+# usage record in one transaction. A row past ``expires_at`` counts nothing (its process was
+# killed); the tenant's next finished call deletes it. Read by tenant: a handful of rows.
+recognize_calls = Table(
+    "recognize_calls",
+    metadata,
+    _uuid("id", primary_key=True),
+    _tenant_fk(),
+    Column("audio_ms", BigInt, nullable=False),
+    Column("expires_at", UTCDateTime(), nullable=False),
+    UniqueConstraint("tenant_id", "id"),
     info=TENANT,
 )
 
@@ -523,128 +548,10 @@ outbox_events = Table(
     UniqueConstraint("tenant_id", "id"),
     Index(
         "ix_outbox_events_undispatched",
+        "tenant_id",
         "id",
         postgresql_where=text("dispatched_at IS NULL"),
         sqlite_where=text("dispatched_at IS NULL"),
-    ),
-    info=TENANT,
-)
-
-webhook_endpoints = Table(
-    "webhook_endpoints",
-    metadata,
-    _uuid("id", primary_key=True),
-    _tenant_fk(),
-    Column("url", Text, nullable=False),
-    Column("description", Text, nullable=True),
-    # The event types it receives: a JSON list of strings.
-    Column("events", JSONType, nullable=False),
-    Column("enabled", Boolean, nullable=False, server_default=text("true")),
-    # Why it is off: ``api`` (a client turned it off) or ``failing`` (only failures for
-    # WEBHOOK_DISABLE_AFTER_DAYS).
-    Column("disabled_reason", Text, nullable=True),
-    # The signing secret, sealed with SPEECH_SECRET_KEY (core.secrets); never in clear.
-    Column("secret", Text, nullable=False),
-    # After a rotation the old secret signs too, until previous_secret_expires_at.
-    Column("previous_secret", Text, nullable=True),
-    Column("previous_secret_expires_at", UTCDateTime(), nullable=True),
-    # The first failure of an unbroken run of failures; cleared by a success.
-    Column("failing_since", UTCDateTime(), nullable=True),
-    _created_at(),
-    _updated_at(),
-    # The tenant's default endpoint (added in 0.3.0): the events of jobs that name no
-    # endpoint, and of files, go to it alone. At most one per tenant.
-    Column("is_default", Boolean, nullable=False, server_default=text("false")),
-    UniqueConstraint("tenant_id", "id"),
-    CheckConstraint("length(url) BETWEEN 1 AND 2048", name="url_length"),
-    CheckConstraint("description IS NULL OR length(description) <= 200", name="description_length"),
-    CheckConstraint("disabled_reason IS NULL OR disabled_reason IN ('api', 'failing')", name="disabled_reason"),
-    CheckConstraint("enabled = (disabled_reason IS NULL)", name="enabled_reason"),
-    CheckConstraint("(previous_secret IS NULL) = (previous_secret_expires_at IS NULL)", name="previous_secret"),
-    Index(
-        "uq_webhook_endpoints_default",
-        "tenant_id",
-        unique=True,
-        postgresql_where=text("is_default"),
-        sqlite_where=text("is_default"),
-    ),
-    info=TENANT,
-)
-
-DELIVERY_STATUSES = ("pending", "succeeded", "failed")
-
-webhook_deliveries = Table(
-    "webhook_deliveries",
-    metadata,
-    _uuid("id", primary_key=True),
-    # Must belong to an endpoint of the same tenant (composite key below).
-    Column("tenant_id", Uuid(as_uuid=True), nullable=False),
-    _uuid("endpoint_id", nullable=False),
-    # The event (the outbox row's id, or a new one for a ping): the webhook-id header,
-    # the same on every attempt and on a redelivery.
-    _uuid("event_id", nullable=False),
-    Column("event_type", Text, nullable=False),
-    # The job the event is about. No foreign key: the delivery may outlive it.
-    _uuid("subject_id"),
-    # The exact request body, rendered once at fan-out: every attempt signs the same bytes.
-    Column("body", Text, nullable=False),
-    Column("status", Text, nullable=False, server_default=text("'pending'")),
-    Column("attempts", Integer, nullable=False, server_default=text("0")),
-    # When the next attempt is due; while an attempt runs, when its lease runs out.
-    Column("next_attempt_at", UTCDateTime(), nullable=False, server_default=utcnow()),
-    # The housekeeper running an attempt now. No index (see the module rules).
-    _uuid("lease_token"),
-    Column("lease_expires_at", UTCDateTime(), nullable=True),
-    Column("last_attempt_at", UTCDateTime(), nullable=True),
-    Column("last_status_code", SmallInteger, nullable=True),
-    Column("last_error", Text, nullable=True),
-    Column("last_response", Text, nullable=True),
-    Column("delivered_at", UTCDateTime(), nullable=True),
-    # The delivery this one sends again (POST /v1/webhook-deliveries/{id}/redeliver).
-    _uuid("redelivery_of"),
-    _created_at(),
-    _updated_at(),
-    UniqueConstraint("tenant_id", "id"),
-    ForeignKeyConstraint(
-        ["tenant_id", "endpoint_id"],
-        ["webhook_endpoints.tenant_id", "webhook_endpoints.id"],
-        ondelete="CASCADE",
-        name="fk_webhook_deliveries_tenant_id_endpoint_id_webhook_endpoints",
-    ),
-    CheckConstraint(_in("status", DELIVERY_STATUSES), name="status"),
-    CheckConstraint("attempts >= 0", name="attempts"),
-    CheckConstraint("(status = 'succeeded') = (delivered_at IS NOT NULL)", name="delivered_at"),
-    CheckConstraint("(lease_token IS NULL) = (lease_expires_at IS NULL)", name="lease"),
-    CheckConstraint("last_response IS NULL OR length(last_response) <= 200", name="last_response_length"),
-    CheckConstraint("length(event_type) BETWEEN 1 AND 64", name="event_type_length"),
-    # The claim: pending deliveries by due time.
-    Index(
-        "ix_webhook_deliveries_due",
-        "next_attempt_at",
-        postgresql_where=text("status = 'pending'"),
-        sqlite_where=text("status = 'pending'"),
-    ),
-    # An endpoint's deliveries, newest first (the list filter, the cascade, the
-    # in-flight count of the claim).
-    Index("ix_webhook_deliveries_tenant_id_endpoint_id_id", "tenant_id", "endpoint_id", "id"),
-    # The list filter ?job_id=, newest first.
-    Index(
-        "ix_webhook_deliveries_tenant_id_subject_id_id",
-        "tenant_id",
-        "subject_id",
-        "id",
-        postgresql_where=text("subject_id IS NOT NULL"),
-        sqlite_where=text("subject_id IS NOT NULL"),
-    ),
-    # One first delivery of an event per endpoint: a repeated fan-out cannot double it.
-    Index(
-        "uq_webhook_deliveries_event",
-        "tenant_id",
-        "endpoint_id",
-        "event_id",
-        unique=True,
-        postgresql_where=text("redelivery_of IS NULL"),
-        sqlite_where=text("redelivery_of IS NULL"),
     ),
     info=TENANT,
 )
@@ -724,15 +631,16 @@ deletion_receipts = Table(
 # ``id`` and ``at`` come from the database and ``db_role`` is the connected role
 # (``current_user``): the service roles may insert every other column only, so they
 # cannot backdate a row or claim another role's rows (``store.roles``). Rows are deleted
-# only by ``audit_log_expire()`` (``0007_audit_log``), after ``audit_settings``.
-AUDIT_ACTOR_KINDS = ("key", "cli", "system")
+# only by ``audit_log_expire()`` (``0007_audit_log``), after ``audit_settings``. On PostgreSQL
+# a trigger lets only the schema owner write the actor kind ``cli``, and a purge clears ``ip``
+# through a function of the owner (``0015_audit_hardening``; neither is in this metadata).
 
 audit_log = Table(
     "audit_log",
     metadata,
     Column("id", BigInt, Identity(always=True), primary_key=True),
     Column("at", UTCDateTime(), nullable=False, server_default=utcnow()),
-    Column("db_role", Text, nullable=False, server_default=text("CURRENT_USER")),
+    Column("db_role", Text, nullable=False, server_default=db_role_default()),
     _uuid("tenant_id"),
     Column("actor_kind", Text, nullable=False),
     # The key that acted (``api_keys.id``; kind ``key``).
@@ -745,9 +653,10 @@ audit_log = Table(
     # The request id: the client's ``X-Request-ID`` when it sent a valid one.
     Column("request_id", Text, nullable=True),
     Column("details", JSONType, nullable=False, server_default=text("'{}'")),
-    CheckConstraint(_in("actor_kind", AUDIT_ACTOR_KINDS), name="actor_kind"),
+    CheckConstraint(_in("actor_kind", ACTOR_KINDS), name="actor_kind"),
     # Actions grow: named in code (``store.repos.audit.Action``); here only their shape.
-    CheckConstraint("action ~ '^[a-z][a-z_]*\\.[a-z][a-z_]*$'", name="action_format"),
+    # PostgreSQL only: SQLite has no regular expressions of its own.
+    CheckConstraint("action ~ '^[a-z][a-z_]*\\.[a-z][a-z_]*$'", name="action_format").ddl_if(dialect="postgresql"),
     CheckConstraint(
         "length(coalesce(target_kind, '')) <= 40 AND length(coalesce(target_id, '')) <= 100 "
         "AND length(coalesce(ip, '')) <= 64 AND length(coalesce(request_id, '')) <= 128",
@@ -767,6 +676,19 @@ audit_settings = Table(
     Column("retention_days", Integer, nullable=False, server_default=text("365")),
     CheckConstraint("id = 1", name="one_row"),
     CheckConstraint("retention_days = 0 OR retention_days BETWEEN 30 AND 36500", name="retention_days"),
+)
+
+# Deployment-wide run leases (added in 0.4.0): one row per periodic run that only one
+# process of a deployment should do at a time (the housekeeper's blob and retention sweeps).
+# A lease is taken and given up in one statement each, on the database's clock, so it holds
+# on a direct connection and through any pooler (``store.leases``). No tenant.
+service_leases = Table(
+    "service_leases",
+    metadata,
+    Column("name", Text, primary_key=True),
+    Column("holder", Text, nullable=False),
+    Column("acquired_at", UTCDateTime(), nullable=False),
+    Column("expires_at", UTCDateTime(), nullable=False),
 )
 
 TENANT_TABLES = tuple(t for t in metadata.sorted_tables if t.info.get("tenant_scoped"))

@@ -25,10 +25,22 @@ Rules, by the scope of the running repository function (``store.scope``):
 - Outside any repository function: a statement on a tenant table fails (data access
   goes through repositories), unless the code runs in ``unguarded()`` (test set-up).
   Raw SQL is allowed there (migrations, ``TRUNCATE`` in tests).
+
+Session state (every statement, outside ``unguarded()``): nothing may depend on the server
+session, which a transaction pooler (PgBouncer) hands to other clients between
+transactions. ``SET`` without ``LOCAL`` (``SET TRANSACTION`` is fine), ``SET ROLE`` and
+``SET SESSION AUTHORIZATION`` (also with ``LOCAL``), ``RESET``, ``DISCARD``, ``LISTEN``
+(``store.notify`` listens on a raw driver connection that never passes here), temporary
+tables, ``WITH HOLD`` cursors and the session advisory locks (``pg_advisory_lock``,
+``pg_try_advisory_lock`` and their ``_shared`` forms, ``pg_advisory_unlock``) fail. A
+transaction-local setting is ``SET LOCAL`` or ``set_config(name, value, true)``; a lock for
+a transaction is ``pg_advisory_xact_lock``; a lock across transactions is a lease row
+(``store.leases``).
 """
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -50,6 +62,7 @@ from sqlalchemy.sql.elements import (
 from sqlalchemy.sql.selectable import Alias, Join
 
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.store import sqlite
 from specivo_speech.store.scope import CROSS_TENANT, current_scope
 
 
@@ -87,10 +100,40 @@ def uninstall(engine: Engine) -> None:
 
 
 def _before_cursor_execute(conn: Any, cursor: Any, statement: Any, *rest: Any) -> None:
+    if statement == sqlite.BEGIN:
+        return  # ``store.sqlite`` begins every transaction, a repository's first statement too
     # ``exec_driver_sql`` skips ``before_execute``: catch it here (no compiled statement).
     context = rest[1] if len(rest) > 1 else None  # (parameters, context, executemany)
     if current_scope() is not None and getattr(context, "compiled", None) is None:
         raise TenantGuardError("driver-level SQL inside a repository function")
+    if not _unguarded.get():
+        check_session_safe(str(statement))
+
+
+class SessionStateError(AssertionError):
+    """A statement would leave state in the server session (unsafe behind a pooler)."""
+
+
+# What a statement must not do: (pattern, why). Matched case-insensitively on the SQL text.
+_SESSION_STATE = (
+    (re.compile(r"^\s*SET\s+(?:SESSION\s+|LOCAL\s+)?(?:ROLE|SESSION\s+AUTHORIZATION)\b", re.I), "SET ROLE"),
+    (re.compile(r"^\s*SET\s+(?!LOCAL\b|TRANSACTION\b)", re.I), "a session SET (use SET LOCAL or set_config)"),
+    (re.compile(r"^\s*(?:RESET|DISCARD)\b", re.I), "RESET or DISCARD"),
+    (re.compile(r"^\s*(?:UN)?LISTEN\b", re.I), "LISTEN outside store.notify"),
+    (re.compile(r"\bCREATE\s+(?:GLOBAL\s+|LOCAL\s+)?TEMP(?:ORARY)?\s+TABLE\b", re.I), "a temporary table"),
+    (re.compile(r"\bDECLARE\b.*\bWITH\s+HOLD\b", re.I | re.S), "a WITH HOLD cursor"),
+    (
+        re.compile(r"\bpg_(?:try_)?advisory_(?:lock|unlock)(?:_shared|_all)?\s*\(", re.I),
+        "a session advisory lock (use pg_advisory_xact_lock or store.leases)",
+    ),
+)
+
+
+def check_session_safe(statement: str) -> None:
+    """Raise ``SessionStateError`` when ``statement`` would leave state in the session."""
+    for pattern, what in _SESSION_STATE:
+        if pattern.search(statement):
+            raise SessionStateError(f"{what}: unsafe behind a transaction pooler: {statement[:120]!r}")
 
 
 def _before_execute(

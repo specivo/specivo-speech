@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.stages.errors import ResourceExhausted
 
 log = logging.getLogger("daemon.engines")
@@ -31,7 +32,7 @@ def free_device_memory() -> None:
         if mps is not None and mps.is_available():
             torch.mps.empty_cache()
     except Exception as exc:  # torch may be absent in some contexts
-        log.debug("memory release skipped: %s", exc)
+        log.debug("memory release skipped: %s", safe_error(exc))
 
 
 def trim_process_memory() -> None:
@@ -52,7 +53,7 @@ def trim_process_memory() -> None:
 
         ctypes.CDLL("libc.so.6").malloc_trim(0)
     except (OSError, AttributeError) as exc:
-        log.debug("malloc_trim unavailable: %s", exc)
+        log.debug("malloc_trim unavailable: %s", safe_error(exc))
 
 
 def is_out_of_memory(exc: BaseException) -> bool:
@@ -166,5 +167,5 @@ def gpu_memory_mb(device: str) -> int | None:
         index = int(device.split(":", 1)[1]) if ":" in device else 0
         return int(torch.cuda.get_device_properties(index).total_memory // _MB)
     except Exception as exc:
-        log.debug("GPU memory unknown: %s", exc)
+        log.debug("GPU memory unknown: %s", safe_error(exc))
         return None

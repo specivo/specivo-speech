@@ -76,7 +76,13 @@ class _Model:
 
 def _load_backend(model: ModelEntry, language: str, device: str) -> AlignBackend:
     import whisperx
+    import whisperx.alignment  # now, not inside load_align_model
 
+    return _load_model(whisperx.load_align_model, model, language, device)
+
+
+def _load_model(load_align_model: Any, model: ModelEntry, language: str, device: str) -> AlignBackend:
+    """Apart from the import, whose frames stay alive (see ``engines.whisper._load_backend``)."""
     settings = load_engine_settings()
     path = installed.require(model, settings.models_dir)
     bundle = model.options.get("torchaudio_bundle")
@@ -87,7 +93,7 @@ def _load_backend(model: ModelEntry, language: str, device: str) -> AlignBackend
         with models_dir.loading(f"the aligner {model.id} ({language})", model.id, settings):
             # WhisperX's align() splits sentences with NLTK: its data must be installed.
             models_dir.ensure_punkt(settings)
-            loaded, metadata = whisperx.load_align_model(
+            loaded, metadata = load_align_model(
                 language_code=language, device=device, model_name=name, model_dir=model_dir, model_cache_only=True
             )
     except ValueError as exc:  # WhisperX could not load the model

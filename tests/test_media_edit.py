@@ -25,6 +25,7 @@ from specivo_speech.media.edit_audio import Layout, Window
 from specivo_speech.media.formats import PCM_INPUT
 from specivo_speech.media.policy import MediaPolicy
 from specivo_speech.media.runner import INPUT, OUTPUT
+from specivo_speech.media.timeline import Reading
 from tests import media_samples
 
 POLICY = MediaPolicy(threads=1)
@@ -116,8 +117,6 @@ def test_defaults_are_filled_in() -> None:
         ({"operations": [{"start_ms": 0, "end_ms": 20}], "output": "mp3"}, "output.preset"),
         ({"operations": [{"start_ms": 0, "end_ms": 20}], "output": {"preset": "archive", "container": "ogg"}},
          "output.container"),
-        ({"operations": [{"start_ms": 0, "end_ms": 20}], "output": {"preset": "playback", "channels": "split"}},
-         "output.channels"),
         ({"operations": [{"start_ms": 0, "end_ms": 20}], "output": {"preset": "recognition", "channels": "keep"}},
          "output.channels"),
     ],
@@ -168,7 +167,7 @@ def test_a_range_that_starts_after_the_end_is_out_of_bounds() -> None:
 
 @pytest.mark.parametrize(
     ("codec", "length", "fails"),
-    [("opus", 129, True), ("opus", 130, False), ("aac", 49, True), ("aac", 50, False), ("flac", 1, False)],
+    [("opus", 129, True), ("opus", 130, False), ("aac", 103, True), ("aac", 104, False), ("flac", 1, False)],
 )
 def test_a_range_must_be_long_enough_to_verify_in_its_codec(codec: str, length: int, fails: bool) -> None:
     assert bool(edits.too_short([Range(1000, 1000 + length)], codec, 20)) is fails
@@ -202,11 +201,13 @@ def test_same_keeps_the_sources_codec_where_it_can(output, codec, container, pre
 
 def test_commands_carry_only_fixed_strings_and_numbers() -> None:
     layout = Layout(48000, 2, 2)
-    decode = decode_template(1, layout, 60_500, 2)
+    decode = decode_template(1, layout, 60_500, Reading())
     assert decode[decode.index("-i") + 1] is INPUT and decode[-1] is OUTPUT
     assert ["-map", "0:a:1"] == decode[decode.index("-map") : decode.index("-map") + 2]
-    assert ["-f", "s16le"] == decode[-3:-1] and "-60.500" not in decode and "60.500" in decode
-    fmt, _, _ = media_edit.output_of(_options({"start_ms": 0, "end_ms": 10}, output="playback"), _info("opus"))
+    assert ["-f", "s16le"] == decode[-3:-1] and "atrim=duration=60.500" in str(decode[decode.index("-af") + 1])
+    fmt = media_edit.plan(_options({"start_ms": 0, "end_ms": 10}, output="playback"), _info("opus")).fmt
+    one = decode_template(0, Layout(48000, 1, 2), 60_500, Reading(), channel=1)
+    assert str(one[one.index("-af") + 1]).startswith("pan=mono|c0=c1,")
     encode = encode_template(fmt, layout, 1)
     assert encode[:6] == ["-threads", "1", "-f", "s16le", "-ar", "48000"]
     assert ["-application", "voip"] == encode[encode.index("-application") : encode.index("-application") + 2]
@@ -519,11 +520,9 @@ def test_encoder_priming_is_trimmed_so_ranges_land_where_the_sound_is(work: Path
     assert _peak_dbfs(kept.output.path, media_samples.CLICK_MS - 50, 1100) > -6  # the burst was there
 
 
-def test_an_edit_and_the_recognition_audio_share_the_audio_streams_timeline(work: Path) -> None:
-    """A video whose audio starts 500 ms after its picture: the edit, like the recognition
-    audio a transcript is timed on, starts at the audio stream's first sample (no shift),
-    so ranges taken from a transcript land on the words they came from. A player shows that
-    moment 500 ms later (a follow-up moves both to the player's timeline)."""
+def test_an_edit_and_the_recognition_audio_share_the_players_timeline(work: Path) -> None:
+    """A video whose audio starts 500 ms after its picture: the edit and the recognition audio a
+    transcript is timed on both have the moment where a player shows it."""
     from specivo_speech.media.prepare import prepare_recognition
 
     source = _input(work, media_samples.click(work.parent / "delayed.mp4", "delayed"))
@@ -531,4 +530,4 @@ def test_an_edit_and_the_recognition_audio_share_the_audio_streams_timeline(work
     edited_at = _onset_ms(kept.output.path)
     recognition_at = _onset_ms(prepare_recognition(source, work, POLICY).path)
     assert abs(edited_at - recognition_at) <= 2
-    assert abs(edited_at - media_samples.CLICK_MS) <= 30  # the AAC priming without an edit list: about 21 ms
+    assert abs(edited_at - media_samples.CLICK_MS - 500) <= 2

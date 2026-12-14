@@ -10,7 +10,9 @@ Fails (exit 1, one line per finding) when:
 - a ``uses:`` in ``.github/workflows/*.yml`` is not pinned to a full 40-hex commit
   (local ``./`` workflows and ``docker://`` images with a digest are fine);
 - a base image of the ``Dockerfile`` (``ARG *_IMAGE=`` defaults and ``FROM`` lines that
-  name an image) is not pinned by ``@sha256:`` digest.
+  name an image) is not pinned by ``@sha256:`` digest;
+- a line of ``tests/sandbox-requirements.txt`` (pytest for ``make sandbox-test``) is not a
+  package of ``uv.lock`` at its version with one of its wheels' hashes.
 
 Whether ``uv.lock`` matches ``pyproject.toml`` is ``uv lock --check`` (the CI job and
 ``make supply-chain`` run both). Standard library only.
@@ -120,8 +122,25 @@ def dockerfile_findings(path: Path) -> list[str]:
     return found
 
 
+def requirements_findings(path: Path, lock: dict) -> list[str]:
+    known = {
+        f"{package.get('name')}=={package.get('version')} --hash={wheel.get('hash')}"
+        for package in lock.get("package", [])
+        for wheel in package.get("wheels", [])
+    }
+    return [
+        f"{path.name}:{number}: {line.split()[0]} is not uv.lock's version with a wheel's hash"
+        for number, line in enumerate(path.read_text().splitlines(), 1)
+        if line.strip() and not line.startswith("#") and line.strip() not in known
+    ]
+
+
 def findings(root: Path) -> list[str]:
-    found = lock_findings(tomllib.loads((root / "uv.lock").read_text()))
+    lock = tomllib.loads((root / "uv.lock").read_text())
+    found = lock_findings(lock)
+    requirements = root / "tests" / "sandbox-requirements.txt"
+    if requirements.exists():
+        found += requirements_findings(requirements, lock)
     for path in sorted((root / ".github" / "workflows").glob("*.y*ml")):
         found += workflow_findings(path)
     dockerfile = root / "Dockerfile"

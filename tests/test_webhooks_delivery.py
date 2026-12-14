@@ -18,17 +18,25 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
 
+from specivo_speech.core import tracing
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.net.egress import EgressPolicy
 from specivo_speech.store.engine import begin
 from specivo_speech.store.repos import outbox, webhook_deliveries
 from specivo_speech.store.types import utc_after, utcnow
 from specivo_speech.webhooks import dispatch, signing
-from specivo_speech.webhooks.egress import EgressPolicy
 from tests import helpers, v1
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.webhook_receiver import Receiver, Reply, running_receiver
 from tests.webhooks_kit import config, local_settings, make_all_due, register, set_delivery, set_endpoint
+
+# Also run on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = pytest.mark.both_dialects
 
 
 @pytest.fixture
@@ -122,6 +130,65 @@ async def test_and_gets_it_again_after_answering_500_once(client, receiver, test
         _verified(endpoint, request)
     [delivery] = await _deliveries(client, job_id=job_id)
     assert (delivery["status"], delivery["attempts"], delivery["last_error"]) == ("succeeded", 2, None)
+
+
+async def test_each_attempt_is_a_span_in_the_jobs_trace_and_the_receiver_gets_no_trace(
+    client, receiver, test_settings, north: Tenant
+):
+    exporter, provider = InMemorySpanExporter(), TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    endpoint = await register(client, f"{receiver.url}?token=marker")
+    receiver.script.append(Reply(500, b"marker"))
+    file = await v1.upload(client)
+    trace = f"00-{'a1' * 16}-{'b2' * 8}-01"
+    created = await client.post(
+        "/v1/transcriptions", json={"file_id": file["id"]}, headers={**auth_headers(), "traceparent": trace}
+    )
+    assert created.status_code == 202, created.text
+    helpers.succeed(helpers.claim(), helpers.store_of(test_settings))
+    dispatch.fan_out()
+    tracing.use_provider(provider)
+    try:
+        for _ in range(2):
+            assert len(dispatch.deliver_due(config(schedule=(0.0,)))) == 1
+        ping = await client.post(f"/v1/webhook-endpoints/{endpoint['id']}/test", headers=auth_headers())
+        assert ping.status_code == 202, ping.text
+        dispatch.deliver_due(config())
+        spans = exporter.get_finished_spans()
+    finally:
+        tracing.shutdown()
+
+    [delivery] = await _deliveries(client, job_id=created.json()["id"])
+    shared = {
+        "webhook.delivery.id": delivery["id"],
+        "webhook.endpoint.id": endpoint["id"],
+        "webhook.event.type": "job.succeeded",
+        "tenant.id": str(north.context.tenant_id),
+    }
+    first, second, pinged = [s for s in spans if s.name == "webhook.delivery"]
+    assert dict(first.attributes) == {
+        **shared,
+        "webhook.attempt": 1,
+        "http.response.status_code": 500,
+        "outcome": "retry",
+        "error.code": "http_status",
+    }
+    assert dict(second.attributes) == {
+        **shared,
+        "webhook.attempt": 2,
+        "http.response.status_code": 200,
+        "outcome": "delivered",
+    }
+    for span in (first, second):
+        assert span.kind is SpanKind.CLIENT
+        assert format(span.context.trace_id, "032x") == "a1" * 16
+        assert span.parent is not None and format(span.parent.span_id, "016x") == "b2" * 8
+    assert (first.status.status_code, first.status.description) == (StatusCode.ERROR, "http_status")
+    assert pinged.parent is None  # a ping is about no job
+    assert not any("marker" in span.to_json() for span in spans)
+    assert receiver.received and not any(
+        name in request.headers for request in receiver.received for name in ("traceparent", "tracestate")
+    )
 
 
 # -- events -----------------------------------------------------------------------------
@@ -232,6 +299,54 @@ async def test_backoff_follows_the_schedule_and_then_gives_up(client, receiver, 
     make_all_due()
     assert dispatch.deliver_due(cfg) == []
     assert len(receiver.received) == 3
+
+
+async def test_attempts_that_never_report_count_and_end_the_delivery(client, receiver, test_settings, caplog):
+    """A housekeeper that dies in each attempt: the delivery ends, the receiver is not blamed."""
+    from specivo_speech.core.metrics import REGISTRY
+
+    endpoint = await register(client, receiver.url)
+    job_id = await _succeeded_job(client, test_settings)
+    dispatch.fan_out()
+    cfg = config(schedule=(10.0, 60.0), disable_after_secs=0.0)  # three attempts
+    for number in (1, 2, 3):
+        assert len(dispatch.claim(cfg, 10)) == 1
+        assert dispatch.claim(cfg, 10) == []  # leased
+        [delivery] = await _deliveries(client, job_id=job_id)
+        assert (delivery["status"], delivery["attempts"]) == ("pending", number)
+        set_delivery(delivery["id"], next_attempt_at=utcnow(), lease_expires_at=utcnow())
+
+    def failed() -> float:
+        return REGISTRY.get_sample_value("speech_webhook_deliveries_total", {"result": "failed"}) or 0.0
+
+    before = failed()
+    with caplog.at_level("INFO", logger="daemon.webhooks"):
+        assert dispatch.claim(cfg, 10) == []
+    [delivery] = await _deliveries(client, job_id=job_id)
+    assert (delivery["status"], delivery["attempts"], delivery["last_error"]) == ("failed", 3, "internal_error")
+    assert delivery["next_attempt_at"] is None and failed() == before + 1
+    assert f"Webhook delivery {delivery['id']} failed for good after 3 attempts (internal_error)" in caplog.text
+    make_all_due()
+    assert dispatch.claim(cfg, 10) == [] and failed() == before + 1  # closed once
+    shown = (await client.get(f"/v1/webhook-endpoints/{endpoint['id']}", headers=auth_headers())).json()
+    assert shown["enabled"] and shown["failing_since"] is None
+    assert receiver.received == []
+
+
+async def test_a_lost_attempt_moves_the_next_one_along_the_schedule(client, receiver, test_settings):
+    await register(client, receiver.url)
+    job_id = await _succeeded_job(client, test_settings)
+    dispatch.fan_out()
+    cfg = config(schedule=(10.0, 60.0))
+    [lost] = dispatch.claim(cfg, 10)
+    set_delivery(lost.id, next_attempt_at=utcnow(), lease_expires_at=utcnow())
+    receiver.script.append(Reply(500))
+    [second] = dispatch.deliver_due(cfg)
+    assert second.retry_in == 60.0
+    make_all_due()
+    assert [o.ok for o in dispatch.deliver_due(cfg)] == [True]
+    [delivery] = await _deliveries(client, job_id=job_id)
+    assert (delivery["status"], delivery["attempts"]) == ("succeeded", 3)
 
 
 async def test_an_endpoint_failing_for_three_days_is_turned_off(client, receiver, test_settings):
@@ -400,6 +515,7 @@ async def test_the_loop_delivers_in_the_background(client, receiver, test_settin
     assert _verified(endpoint, receiver.received[0])["type"] == "job.succeeded"
 
 
+@pytest.mark.pg_only  # SKIP LOCKED
 def test_two_housekeepers_fan_an_event_out_once(north: Tenant):
     """The fan-out takes each event under a row lock and marks it in the same transaction."""
     from specivo_speech.core.ids import new_id

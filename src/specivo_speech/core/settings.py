@@ -5,16 +5,18 @@ This module (with its parts ``core.settings_limits``, ``core.settings_observabil
 place of the package that reads the environment. Variable names and
 defaults are the ones the processes used before they shared this module.
 
-- ``Settings``: the API (and the database and keys the realtime worker shares with it).
-  Cached by ``get_settings()``.
-- ``RealtimeSettings``: the realtime recognize worker. Cached by
-  ``get_realtime_settings()``.
+- ``Settings``: the API. Cached by ``get_settings()``.
+- ``RealtimeSettings``: the realtime recognize worker, with the database and the limits of
+  API keys it needs of its own. Cached by ``get_realtime_settings()``.
 - ``DaemonSettings``: the batch daemon. Not cached: ``load_daemon_settings()`` reads the
   environment on every call, as the daemon always did (an operator restarting with a new
   environment, or a test changing a variable, sees the current value).
 - ``EngineSettings``: what the engines read when they load a model, and where the models
   live (``MODELS_DIR``, ``MODELS_READ_ONLY``; see ``core.models_dir``).
-- ``DatabaseSettings``: the connection alone, for the migration and key commands.
+- ``DatabaseSettings`` (in ``core.settings_database``): where the database is
+  (``DATABASE_URL``, ``MIGRATION_DATABASE_URL``), who connects (``DATABASE_USER``,
+  ``DATABASE_PASSWORD[_FILE]``), ``DATABASE_POOLER`` and the synchronous engine's pool
+  (``WORKER_DB_POOL_*``); alone, for the migration and key commands.
 - ``JobSettings``: routing rules and retries of jobs (API).
 - ``CatalogueSettings``: the model catalogue's deployment overlay (``MODELS_OVERLAY_DIR``).
 - ``QueueSettings``: leases, sweeps, retries, pools, shutdown and wake-ups (daemon).
@@ -23,14 +25,16 @@ defaults are the ones the processes used before they shared this module.
 - ``BlobSettings``: the blob store, a local directory or S3 (API, daemons, housekeeper).
 - ``BlobSweepSettings``: the orphan sweep of the blob store (housekeeper only).
 - ``ProxySettings``: reverse-proxy options of both HTTP servers (API and realtime).
-- ``WebhookSettings`` (in ``core.settings_webhooks``): the secret key, the egress rules,
-  the per-tenant webhook limits and webhook delivery (API and housekeeper; never the
-  daemons or the realtime worker).
+- ``WebhookApiSettings`` and ``WebhookDeliverySettings`` (in ``core.settings_webhooks``):
+  what the API checks at registration, and what the housekeeper delivers with; both hold
+  the secret key and the egress rules (never the daemons or the realtime worker).
+- ``UrlFetchSettings`` (in ``core.settings_fetch``): fetch by URL, its allow-list and limits
+  (API and housekeeper). Added in 0.4.0.
 - ``RetentionSettings``: retention defaults and caps (API, housekeeper, ``tenants set``).
 - ``HousekeeperSettings``: the housekeeper process (sweeps, purges, webhook delivery).
-- ``QuotaSettings`` and ``MediaBudgetSettings`` (in ``core.settings_limits``, part of this
-  module): the tenant quotas' defaults, the queue ceiling, the failed-key throttle, and
-  the time budget of a file judged by its size.
+- ``QuotaSettings``, ``RequestLimitSettings`` and ``MediaBudgetSettings`` (in
+  ``core.settings_limits``, part of this module): the tenant quotas' defaults, the queue
+  ceiling, the failed-key throttle, and the time budget of a file judged by its size.
 - ``ApiPoolSettings`` and ``RealtimePoolSettings`` (in ``core.settings_database``): the
   database connection pools of the API and the realtime worker.
 - ``ObservabilitySettings`` (in ``core.settings_observability``, part of every process's
@@ -39,16 +43,18 @@ defaults are the ones the processes used before they shared this module.
 
 Rules shared by every class:
 
-- Variables are found by their documented names only (``POSTGRES_PORT``,
+- Variables are found by their documented names only (``DATABASE_URL``,
   ``REALTIME_PORT``, ...), never by the Python field name (``port``, ``host``).
 - An empty variable counts as unset: the default applies.
 - A value that does not validate is a ``ConfigurationError`` naming the variables
   (``core.settings_base``); the command reports it with exit code 2.
 - Outside ``ENVIRONMENT=development`` a process refuses to start without a real
   database password (``DatabaseSettings.require_database_password``).
-- Secrets (``POSTGRES_PASSWORD``, ``HF_TOKEN``, the S3 keys, ``SPEECH_SECRET_KEY``) are ``SecretStr``: ``repr()`` and
+- Secrets (``DATABASE_PASSWORD``, ``HF_TOKEN``, the S3 keys, ``SPEECH_SECRET_KEY``) are ``SecretStr``: ``repr()`` and
   ``str()`` of a settings object never show them, and no field shows a connection
   string. Code that needs the value calls ``get_secret_value()``.
+- Every secret ``<NAME>`` can come from a file named by ``<NAME>_FILE`` instead
+  (``core.secret_files``: the file wins, and others may not read it).
 """
 
 from __future__ import annotations
@@ -58,31 +64,35 @@ import re
 import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import NoDecode
 
-from specivo_speech.core.pools import DEFAULT_WORKER_POOLS
+from specivo_speech.core.pools import DEFAULT_WORKER_POOLS, POOL_NAME_PATTERN
 from specivo_speech.core.retention import KINDS, Limits
 from specivo_speech.core.routing_rules import RoutingRule, parse_routing_rules
-from specivo_speech.core.settings_base import COMMON_CONFIG, ConfigurationError, EnvFlag, SettingsBase
-from specivo_speech.core.settings_database import ApiPoolSettings, RealtimePoolSettings
+from specivo_speech.core.secret_files import secret_value
+from specivo_speech.core.settings_base import COMMON_CONFIG, EnvFlag, SettingsBase
+from specivo_speech.core.settings_base import ConfigurationError as ConfigurationError  # re-exported
+from specivo_speech.core.settings_database import (
+    ApiPoolSettings,
+    DatabaseSettings,
+    PoolerSettings,
+    RealtimePoolSettings,
+)
+from specivo_speech.core.settings_fetch import UrlFetchSettings
 from specivo_speech.core.settings_limits import (
     AudioQuotaSettings,
     MediaBudgetSettings,
     QuotaSettings,
+    RequestLimitSettings,
     RunningLimitSettings,
 )
 from specivo_speech.core.settings_observability import ObservabilitySettings
-from specivo_speech.core.settings_webhooks import WebhookSettings
-
-if TYPE_CHECKING:
-    from sqlalchemy import URL
-
-# The development database password of the compose files and the tests. Refused, like
-# an empty password, outside ENVIRONMENT=development.
-DEV_DATABASE_PASSWORD = "devpassword"
+from specivo_speech.core.settings_pools import InferencePoolSettings
+from specivo_speech.core.settings_remote import RemoteCallSettings, RemoteEngineSettings
+from specivo_speech.core.settings_webhooks import WebhookApiSettings, WebhookDeliverySettings
 
 # GigaAM's short form takes up to about 25 s per call; one recognition window never goes
 # beyond it. Longer audio is cut at pauses into windows (pipeline.windowing).
@@ -93,54 +103,6 @@ RECOGNIZE_HARD_MAX_SECONDS = 60.0
 MAX_PINNED_MODELS = 8
 
 _COMMON = COMMON_CONFIG
-
-
-class DatabaseSettings(SettingsBase):
-    """PostgreSQL connection from POSTGRES_*, and ENVIRONMENT."""
-
-    model_config = _COMMON
-
-    # "development" allows the development database password; anything else refuses it.
-    environment: str = Field(default="production", alias="ENVIRONMENT")
-    postgres_user: str = Field(default="transcribe", alias="POSTGRES_USER")
-    postgres_password: SecretStr = Field(default=SecretStr(""), alias="POSTGRES_PASSWORD")
-    postgres_db: str = Field(default="transcribe", alias="POSTGRES_DB")
-    postgres_host: str = Field(default="localhost", alias="POSTGRES_HOST")
-    postgres_port: int = Field(default=5432, alias="POSTGRES_PORT")
-
-    @property
-    def database_url(self) -> URL:
-        """SQLAlchemy URL of every process (psycopg 3 driver).
-
-        One URL for both sides: ``create_engine`` uses psycopg synchronously (daemon,
-        commands, migrations), ``create_async_engine`` asynchronously (API, realtime).
-        Built from its parts, so any character in the user name or password is safe.
-        ``str()`` and ``repr()`` of the URL mask the password.
-        """
-        from sqlalchemy import URL  # every extra that connects installs SQLAlchemy
-
-        return URL.create(
-            "postgresql+psycopg",
-            username=self.postgres_user,
-            password=self.postgres_password.get_secret_value(),
-            host=self.postgres_host,
-            port=self.postgres_port,
-            database=self.postgres_db,
-        )
-
-    def require_database_password(self) -> None:
-        """Refuse to start without a real POSTGRES_PASSWORD outside development.
-
-        Every server process and command that connects calls this first.
-        """
-        if self.environment == "development":
-            return
-        if self.postgres_password.get_secret_value() in ("", DEV_DATABASE_PASSWORD):
-            raise ConfigurationError(
-                "POSTGRES_PASSWORD is unset, empty or the development default "
-                f"'{DEV_DATABASE_PASSWORD}'. Set a real password, or ENVIRONMENT=development "
-                "for a local development setup."
-            )
 
 
 class BlobSettings(SettingsBase):
@@ -168,6 +130,9 @@ class BlobSettings(SettingsBase):
     # Empty: boto3's own credential chain (environment, shared files, instance role).
     s3_access_key_id: SecretStr | None = Field(default=None, alias="S3_ACCESS_KEY_ID")
     s3_secret_access_key: SecretStr | None = Field(default=None, alias="S3_SECRET_ACCESS_KEY")
+    # Files that hold them instead (``core.secret_files``), read when the settings are.
+    s3_access_key_id_file: Path | None = Field(default=None, alias="S3_ACCESS_KEY_ID_FILE")
+    s3_secret_access_key_file: Path | None = Field(default=None, alias="S3_SECRET_ACCESS_KEY_FILE")
     # Put every key under this prefix (sharing a bucket), e.g. "speech/".
     s3_key_prefix: str = Field(default="", alias="S3_KEY_PREFIX")
     # Uploads longer than one part go up as a multipart upload of parts this size.
@@ -181,6 +146,14 @@ class BlobSettings(SettingsBase):
         if v and (v.startswith("/") or not v.endswith("/") or "//" in v or ".." in v.split("/")):
             raise ValueError("S3_KEY_PREFIX: empty, or segments ending with '/', e.g. 'speech/'")
         return v
+
+    @model_validator(mode="after")
+    def _read_s3_keys(self) -> BlobSettings:
+        self.s3_access_key_id = secret_value("S3_ACCESS_KEY_ID", self.s3_access_key_id, self.s3_access_key_id_file)
+        self.s3_secret_access_key = secret_value(
+            "S3_SECRET_ACCESS_KEY", self.s3_secret_access_key, self.s3_secret_access_key_file
+        )
+        return self
 
     @model_validator(mode="after")
     def _s3_needs_a_bucket(self) -> BlobSettings:
@@ -277,6 +250,10 @@ def _days(name: str, default: int) -> Any:
     return Field(default=default, ge=0, le=36500, alias=name)
 
 
+# The longest RETENTION_USAGE_MONTHS.
+_USAGE_MONTHS_MAX = 1200
+
+
 class RetentionSettings(SettingsBase):
     """Retention (``core.retention``): a default and a cap per kind; 0 = keep until
     deleted (a default of 0 needs a cap of 0; a cap of 0 is no cap). Added in 0.2.0."""
@@ -292,6 +269,20 @@ class RetentionSettings(SettingsBase):
     retention_job_days: int = _days("RETENTION_JOB_DAYS", 90)
     retention_job_max_days: int = _days("RETENTION_JOB_MAX_DAYS", 365)
     retention_receipt_days: int = _days("RETENTION_RECEIPT_DAYS", 365)
+    # Usage records: the current UTC month and this many before it (``core.retention.usage_kept_from``);
+    # 0: kept for ever. Added in 0.4.0.
+    retention_usage_months: int = Field(default=13, alias="RETENTION_USAGE_MONTHS")
+
+    @field_validator("retention_usage_months", mode="before")
+    @classmethod
+    def _whole_months(cls, value: Any) -> int:
+        text = str(value).strip()
+        if not (text.isascii() and text.isdigit() and int(text) <= _USAGE_MONTHS_MAX):
+            raise ValueError(
+                f"a whole number of months, 1 to {_USAGE_MONTHS_MAX} (the quotas need every usage record of the "
+                "current UTC month), or 0 to keep usage records for ever"
+            )
+        return int(text)
 
     @model_validator(mode="after")
     def _defaults_within_caps(self) -> RetentionSettings:
@@ -301,15 +292,18 @@ class RetentionSettings(SettingsBase):
     def retention_limits(self) -> Limits:
         caps = {k: "retention_{}_max_{}".format(*k.rsplit("_", 1)) for k in KINDS}
         pairs = {k: (getattr(self, f"retention_{k}"), getattr(self, caps[k])) for k in KINDS}
-        return Limits.configured(pairs, self.retention_receipt_days)
+        return Limits.configured(pairs, self.retention_receipt_days, self.retention_usage_months)
 
 
 class Settings(
     ProxySettings,
     BlobSettings,
     JobSettings,
-    WebhookSettings,
+    WebhookApiSettings,
+    UrlFetchSettings,
+    RemoteEngineSettings,
     RetentionSettings,
+    InferencePoolSettings,
     QuotaSettings,
     MediaBudgetSettings,
     ApiPoolSettings,
@@ -326,6 +320,9 @@ class Settings(
         """Uploads one tenant may have in progress at once."""
         return self.max_concurrent_uploads_per_tenant or max(1, self.max_concurrent_uploads // 2)
 
+    # Where an upload is spooled while it arrives (``core.spool``); unset: the system's
+    # temporary directory.
+    upload_spool_dir: Path | None = Field(default=None, alias="TMPDIR")
     # Uploads received at once: one more is answered 503 with Retry-After before its
     # body is read. Threads for blob store calls (uploads, transcript reads, deletes),
     # apart from the default thread pool that short calls use.
@@ -401,10 +398,20 @@ class SandboxSettings(SettingsBase):
     media_sandbox: SandboxMode = Field(default=_default_media_sandbox(), alias="MEDIA_SANDBOX")
 
 
-class RealtimeSettings(ProxySettings, SandboxSettings, RealtimePoolSettings, ObservabilitySettings):
-    """The realtime recognize worker (database and keys: ``Settings``)."""
+class RealtimeSettings(
+    ProxySettings,
+    SandboxSettings,
+    RequestLimitSettings,
+    RealtimePoolSettings,
+    ObservabilitySettings,
+    DatabaseSettings,
+):
+    """The realtime recognize worker. It reads API keys and writes usage records, so it has the
+    database and the limits of a key; nothing else of the API's settings."""
 
     model_config = _COMMON
+
+    migrate_on_start: bool = Field(default=True, alias="MIGRATE_ON_START")  # as for the API
 
     host: str = Field(default="0.0.0.0", alias="REALTIME_HOST")
     port: int = Field(default=8000, alias="REALTIME_PORT")
@@ -472,6 +479,11 @@ class RealtimeSettings(ProxySettings, SandboxSettings, RealtimePoolSettings, Obs
             raise ValueError(f"REALTIME_MODELS: at most {MAX_PINNED_MODELS} models")
         return ",".join(names)
 
+    @property
+    def names_models(self) -> bool:
+        """The deployment names the pinned models (not the default one)."""
+        return bool(self.models) or "model" in self.model_fields_set
+
     def pinned_model_ids(self) -> tuple[str, ...]:
         """The pinned models in order: ``REALTIME_MODELS``, else ``REALTIME_MODEL``."""
         return tuple(self.models.split(",")) if self.models else (self.model,)
@@ -510,6 +522,7 @@ class EngineSettings(CatalogueSettings):
     models_read_only: EnvFlag = Field(default=True, alias="MODELS_READ_ONLY")
     # Only `models install` uses it (gated models); never stored, never sent elsewhere.
     hf_token: SecretStr | None = Field(default=None, alias="HF_TOKEN")
+    hf_token_file: Path | None = Field(default=None, alias="HF_TOKEN_FILE")
     # The model hub `models install` downloads from (a mirror for an air-gapped site).
     hf_endpoint: str = Field(default="https://huggingface.co", alias="HF_ENDPOINT")
     whisper_threads: int = Field(default=8, alias="WHISPER_THREADS")
@@ -557,8 +570,10 @@ class EngineSettings(CatalogueSettings):
         return v.rstrip("/")
 
     def hf_token_value(self) -> str | None:
-        """The Hugging Face token itself, for the library call that needs it."""
-        return self.hf_token.get_secret_value() if self.hf_token is not None else None
+        """The Hugging Face token itself, for the library call that needs it (a file is read
+        only here: a worker never asks)."""
+        token = secret_value("HF_TOKEN", self.hf_token, self.hf_token_file)
+        return token.get_secret_value() if token is not None else None
 
 
 def load_engine_settings() -> EngineSettings:
@@ -566,11 +581,13 @@ def load_engine_settings() -> EngineSettings:
     return EngineSettings()
 
 
-# A pool name: also part of the notification channel ``speech_jobs_<pool>``.
-POOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,39}$"
+def load_remote_settings() -> RemoteCallSettings:
+    """The remote engine settings, fresh from the environment on every call (the worker
+    reads them for each job that runs a remote model)."""
+    return RemoteCallSettings()
 
 
-class QueueSettings(RunningLimitSettings):
+class QueueSettings(RunningLimitSettings, PoolerSettings):
     """The job queue as a worker sees it (see ``queue.config.QueueConfig``).
 
     A claimed job holds a lease of ``JOB_LEASE_SECS``, extended every
@@ -598,8 +615,9 @@ class QueueSettings(RunningLimitSettings):
     worker_finish_grace_secs: float = Field(default=10.0, ge=0, alias="WORKER_FINISH_GRACE_SECS")
     # Rows of stopped (or silent) workers are deleted after this many days.
     worker_rows_keep_days: float = Field(default=7.0, gt=0, alias="WORKER_ROWS_KEEP_DAYS")
-    # LISTEN for new jobs on a dedicated connection; off behind a transaction pooler.
-    queue_listen: EnvFlag = Field(default=True, alias="QUEUE_LISTEN")
+    # LISTEN for new jobs on a dedicated connection. Unset: LISTEN unless
+    # DATABASE_POOLER=transaction (LISTEN cannot work there: the workers poll).
+    queue_listen: EnvFlag | None = Field(default=None, alias="QUEUE_LISTEN")
     queue_poll_secs: float = Field(default=5.0, gt=0, alias="QUEUE_POLL_SECS")
     # Affinity: an inference worker prefers, within the best priority, a job whose models
     # it holds, but never skips a job that has been claimable this long (0: no affinity).
@@ -628,6 +646,22 @@ class QueueSettings(RunningLimitSettings):
         if self.job_heartbeat_secs * 2 > self.job_lease_secs:
             raise ValueError("JOB_HEARTBEAT_SECS must be at most half of JOB_LEASE_SECS")
         return self
+
+    @model_validator(mode="after")
+    def _listen_needs_a_session(self) -> QueueSettings:
+        if self.queue_listen and self.database_pooler == "transaction":
+            raise ValueError(
+                "QUEUE_LISTEN=true cannot work with DATABASE_POOLER=transaction (LISTEN needs a session "
+                "connection): unset QUEUE_LISTEN, and the workers poll every QUEUE_POLL_SECS"
+            )
+        return self
+
+    def listens(self) -> bool:
+        """Whether the workers LISTEN for new jobs: ``QUEUE_LISTEN``, else unless the pooler
+        is a transaction pooler."""
+        if self.queue_listen is not None:
+            return self.queue_listen
+        return self.database_pooler != "transaction"
 
     def pools(self) -> tuple[str, ...]:
         return tuple(self.worker_pools.split(","))
@@ -661,19 +695,22 @@ class DaemonSettings(
     QueueSettings,
     MediaSettings,
     EngineSettings,
+    RemoteEngineSettings,
     BlobSettings,
     ObservabilitySettings,
     DatabaseSettings,
 ):
     """The batch daemon (inference and media workers).
 
-    No webhook, egress or blob sweep settings (``WebhookSettings``, ``BlobSweepSettings``):
+    No webhook, egress or blob sweep settings (``core.settings_webhooks``, ``BlobSweepSettings``):
     since 0.2.0 only the housekeeper delivers webhooks and sweeps blobs, and since 0.3.0 a
     daemon neither reads nor checks those variables, so an invalid value there does not stop
-    it. A daemon makes no outbound request and seals nothing: it writes job events to the
-    outbox, which the housekeeper renders and signs. Nor ``JobSettings`` (``ROUTING_RULES``,
-    ``MAX_FILE_RETRIES``): the API plans a job and fixes its attempts at submit; the daemon
-    reads the catalogue overlay through ``EngineSettings``.
+    it. A daemon writes job events to the outbox, which the housekeeper renders and signs.
+    Its only outbound requests are remote engine calls (``RemoteEngineSettings``, added in
+    0.4.0: off unless ``REMOTE_ENGINES_ENABLED``); ``SPEECH_SECRET_KEY``, which opens the
+    vendor credentials, is read only when such a job runs (``load_remote_settings``). Nor
+    ``JobSettings`` (``ROUTING_RULES``, ``MAX_FILE_RETRIES``): the API plans a job and fixes
+    its attempts at submit; the daemon reads the catalogue overlay through ``EngineSettings``.
     """
 
     model_config = _COMMON
@@ -696,7 +733,19 @@ class DaemonSettings(
     # job's end); 0 never exits. The service never powers a host off: a host unit reacts
     # to the exit (deploy/gpu-vm/systemd).
     idle_exit_after_secs: float = Field(default=0.0, ge=0, alias="IDLE_EXIT_AFTER_SECS")
+    # The exit code of an idle exit only (never a stop signal, a failure or a redeploy). 0 is
+    # allowed, but then an idle exit cannot be told from a stop, and a host that acts on the code
+    # never acts. 1 and 2 are Python's and the command line's own errors, and 125 and up belong to
+    # the shell and to Docker, so those are refused.
+    idle_exit_code: int = Field(default=0, ge=0, le=124, alias="IDLE_EXIT_CODE")
     migrate_on_start: EnvFlag = Field(default=True, alias="MIGRATE_ON_START")
+
+    @field_validator("idle_exit_code")
+    @classmethod
+    def _idle_exit_code_is_free(cls, v: int) -> int:
+        if v in (1, 2):
+            raise ValueError("IDLE_EXIT_CODE: 1 and 2 are taken (Python and command-line errors); use 0 or 3 to 124")
+        return v
 
     @field_validator("warm_models")
     @classmethod
@@ -708,7 +757,15 @@ class DaemonSettings(
 
 
 class HousekeeperSettings(
-    RetentionSettings, BlobSweepSettings, BlobSettings, WebhookSettings, ObservabilitySettings, DatabaseSettings
+    RetentionSettings,
+    BlobSweepSettings,
+    BlobSettings,
+    WebhookDeliverySettings,
+    UrlFetchSettings,
+    InferencePoolSettings,
+    QuotaSettings,
+    ObservabilitySettings,
+    DatabaseSettings,
 ):
     """The housekeeper process (``specivo_speech.housekeeper``). Added in 0.2.0."""
 

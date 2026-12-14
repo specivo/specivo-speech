@@ -1,13 +1,18 @@
 # Local development stack: make dev-up / dev-down (compose project specivo-speech-dev).
 #
-#   PostgreSQL   localhost:5454
+#   PostgreSQL   localhost:5454          (compose.postgres.yml)
 #   API          http://localhost:8037   (a key: make dev-key)
 #   realtime     http://localhost:8038   (profile realtime: make dev-up PROFILES="--profile realtime")
 #   daemon       no port                 (profile daemon, CPU engines incl. WhisperX)
 #   media        no port                 (profile daemon, ffmpeg work: probe, prepare)
 #   housekeeper  no port                 (always: webhook delivery, retention and blob sweeps, purges)
 #
-# PostgreSQL image: SPECIVO_SPEECH_PG_IMAGE (default postgres:19).
+# The database is a choice of compose files (make dev-up uses the first two):
+#   compose.yml                          the services, no database: DATABASE_URL names yours
+#   + compose.postgres.yml               a bundled PostgreSQL (SPECIVO_SPEECH_PG_IMAGE, default postgres:19)
+#   + compose.pgbouncer.yml              PgBouncer in front of either (after compose.postgres.yml)
+# The services reach the database over the networks db_net, daemon_db and media_db (see
+# `networks` below).
 #
 # Blobs (uploads, transcripts): the named volume `blobs`, mounted by the API, the
 # daemon, the media worker and the housekeeper (BLOB_STORE=local). For S3-compatible object storage instead (required once
@@ -30,15 +35,15 @@
 # The folder must belong to the container user: create blobs and models in it (docker would
 # create them as root), then chown -R 10005:10005 on those two
 # (see docs/operators/data-directory.md, which also moves existing volumes into it and
-# overrides a single mount in compose.override.yml). The media worker's scratch stays a
-# named volume: it holds nothing worth keeping.
+# overrides a single mount in compose.override.yml). The scratch volumes stay
+# named volumes: they hold nothing worth keeping.
 # - Models: weights live in one host directory, mounted at /models (MODELS_DIR). Workers
 #   (daemon, realtime) only read it: they mount it :ro and run with MODELS_READ_ONLY=true
 #   (the default), never download, and load only installed models. Install them first
 #   with the one-off `models` service, the only one with write access:
-#     docker compose -p specivo-speech-dev -f deploy/local/compose.yml run --rm models install MODEL_ID... [--device cpu|cuda]
-#     docker compose -p specivo-speech-dev -f deploy/local/compose.yml run --rm models list
-#     docker compose -p specivo-speech-dev -f deploy/local/compose.yml run --rm models verify
+#     docker compose -p specivo-speech-dev -f deploy/local/compose.yml -f deploy/local/compose.postgres.yml run --rm models install MODEL_ID... [--device cpu|cuda]
+#     docker compose -p specivo-speech-dev -f deploy/local/compose.yml -f deploy/local/compose.postgres.yml run --rm models list
+#     docker compose -p specivo-speech-dev -f deploy/local/compose.yml -f deploy/local/compose.postgres.yml run --rm models verify
 #   The directory (${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}, relative to this file) must belong to
 #   uid 10005, once:  sudo mkdir -p DIR && sudo chown -R 10005:10005 DIR. Gated models
 #   (pyannote-community-1) need their terms accepted on the hub, `--accept-terms ID` and
@@ -53,52 +58,88 @@
 #   Only the operator may be able to change it or the models directory: owned by
 #   10005 or root, no group or other write (sudo chmod -R go-w DIR), else the
 #   services refuse to start and name the paths.
-# Database roles (added in 0.3.0): the one-off `migrate` service connects as the schema
-# owner (POSTGRES_USER), migrates and grants each process its role (`specivo-speech roles
+# Database roles: the one-off `migrate` service connects as the schema
+# owner (DATABASE_USER, DATABASE_PASSWORD), migrates and grants each process its role (`specivo-speech roles
 # grant --create`); every other service connects as its own role with data rights only
 # and MIGRATE_ON_START=false. Development passwords below; set SPEECH_DB_PASSWORD_<ROLE>
 # to change them (the migrate service gives a role its password when it creates it, or
 # with `roles grant --rotate`).
-x-db-env: &db-env
-  DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
-  # The development database password is accepted only here.
-  ENVIRONMENT: development
-  POSTGRES_DB: ${POSTGRES_DB:-transcribe}
-  POSTGRES_HOST: postgres
-  POSTGRES_PORT: "5432"
+
+# Settings: every service reads the .env next to this file (env_file, optional). Values there
+# reach every container, except the ones blanked below (a secret the service does not hold, and
+# the *_FILE setting of a secret it does not hold) and the ones set here, which are the container's
+# own (ports, paths, the process's role). A tuned value keeps its default when .env leaves it out.
+x-env-file: &env-file
+  - path: .env
+    required: false
+
+# Secrets a service does not hold, blanked (an empty value is "not set" for the settings).
+x-no-db-secrets: &no-db-secrets
+  DATABASE_PASSWORD: ""
+  SPEECH_DB_PASSWORD_API: ""
+  SPEECH_DB_PASSWORD_WORKER: ""
+  SPEECH_DB_PASSWORD_MEDIA: ""
+  SPEECH_DB_PASSWORD_REALTIME: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
+x-no-webhook-secrets: &no-webhook-secrets
+  SPEECH_SECRET_KEY: ""
+  SPEECH_PREVIOUS_SECRET_KEYS: ""
+x-no-s3-keys: &no-s3-keys
+  S3_ACCESS_KEY_ID: ""
+  S3_SECRET_ACCESS_KEY: ""
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
+  AWS_SESSION_TOKEN: ""
+
+x-no-otel-headers: &no-otel-headers
+  OTEL_EXPORTER_OTLP_HEADERS: ""
+  OTEL_EXPORTER_OTLP_TRACES_HEADERS: ""
+  OTEL_EXPORTER_OTLP_METRICS_HEADERS: ""
+  OTEL_EXPORTER_OTLP_LOGS_HEADERS: ""
+
+x-no-hf-token: &no-hf-token
+  HF_TOKEN: ""
+# A *_FILE setting follows its secret: a service gets it from the .env only when it holds that
+# secret (the anchors below mirror the ones above, one per secret). S3_CA_BUNDLE is not a secret:
+# it goes wherever the S3 keys go. The schema owner's file and the role files belong to migrate
+# alone: a long-running service takes its own password from the compose file (the role's
+# variable), and DATABASE_PASSWORD_FILE would win over it. A file a service needs must be mounted
+# into it (see the compose.override.yml example in the settings guide).
+x-no-db-files: &no-db-files
+  DATABASE_PASSWORD_FILE: ""
+  SPEECH_DB_PASSWORD_API_FILE: ""
+  SPEECH_DB_PASSWORD_WORKER_FILE: ""
+  SPEECH_DB_PASSWORD_MEDIA_FILE: ""
+  SPEECH_DB_PASSWORD_REALTIME_FILE: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER_FILE: ""
+
+x-no-webhook-files: &no-webhook-files
+  SPEECH_SECRET_KEY_FILE: ""
+  SPEECH_PREVIOUS_SECRET_KEYS_FILE: ""
+
+x-no-s3-files: &no-s3-files
+  S3_ACCESS_KEY_ID_FILE: ""
+  S3_SECRET_ACCESS_KEY_FILE: ""
+  S3_CA_BUNDLE: ""
+
+x-no-hf-file: &no-hf-file
+  HF_TOKEN_FILE: ""
+
+# Every process serves /metrics, /healthz and /readyz on METRICS_PORT with no key, never
+# published: the health checks reach it inside the container, Prometheus over the service's own
+# metrics_<service> network (below).
+x-role-env: &role-env
   MIGRATE_ON_START: "false"
-  # The probe port of every process (/metrics, /healthz, /readyz; no key): never published.
   METRICS_PORT: "9400"
   METRICS_HOST: 0.0.0.0
 
-x-owner-env: &owner-env
-  <<: *db-env
-  POSTGRES_USER: ${POSTGRES_USER:-transcribe}
-  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
-  SPEECH_DB_PASSWORD_API: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
-  SPEECH_DB_PASSWORD_WORKER: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
-  SPEECH_DB_PASSWORD_MEDIA: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
-  SPEECH_DB_PASSWORD_REALTIME: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
-  SPEECH_DB_PASSWORD_HOUSEKEEPER: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
+# The dev stack's passwords: a development database and the roles' defaults; set
+# SPEECH_DB_PASSWORD_<ROLE> in .env to change them (the migrate service gives a role its password
+# when it creates it, or with `roles grant --rotate`).
+x-dev-env: &dev-env
+  ENVIRONMENT: development
 
 services:
-  postgres:
-    image: ${SPECIVO_SPEECH_PG_IMAGE:-postgres:19}
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-transcribe}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpassword}
-      POSTGRES_DB: ${POSTGRES_DB:-transcribe}
-    volumes:
-      - ${SPEECH_DATA_DIR:-postgres_data}${SPEECH_DATA_DIR:+/postgres}:/var/lib/postgresql
-    ports:
-      - "127.0.0.1:${DEV_POSTGRES_PORT:-5454}:5432"
-    networks: [default, media_db, daemon_db]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transcribe}"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
   migrate:
     # One-off at every `up`: the schema to this version, then the roles and their rights.
     # Also the operator's commands: `run --rm migrate specivo-speech keys ...`.
@@ -106,31 +147,56 @@ services:
       context: ../..
       target: api
     command: ["sh", "-c", "specivo-speech migrate && specivo-speech roles grant --create"]
+    env_file: *env-file
     environment:
-      <<: *owner-env
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      <<: [*role-env, *dev-env, *no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-webhook-files, *no-s3-files, *no-hf-file, *no-otel-headers]
+      # The schema owner, with its password; the roles' passwords are given to roles grant.
+      DATABASE_USER: ${DATABASE_USER:-speech}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:-devpassword}
+      SPEECH_DB_PASSWORD_API: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
+      SPEECH_DB_PASSWORD_WORKER: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
+      SPEECH_DB_PASSWORD_MEDIA: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
+      SPEECH_DB_PASSWORD_REALTIME: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
+      SPEECH_DB_PASSWORD_HOUSEKEEPER: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    depends_on:
-      postgres: {condition: service_healthy}
+    networks: [db_net]
 
   api:
     build:
       context: ../..
       target: api
     command: ["specivo-speech", "api"]
+    env_file: *env-file
     environment:
-      <<: *db-env
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}api
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
-      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-2147483648}
-      ROUTING_RULES: ${ROUTING_RULES:-}
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}api
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_API:-dev-api-password}
+      TMPDIR: /data/scratch
+      BLOB_LOCAL_DIR: /data/blobs
+    # Read-only root. An upload is spooled to TMPDIR while it arrives: a disk-backed volume,
+    # not tmpfs, since memory is the wrong place for it. At the defaults up to
+    # MAX_CONCURRENT_UPLOADS (8) x MAX_UPLOAD_BYTES (2 GiB) = 16 GiB at once; a full volume
+    # answers 503 `busy` and frees what it took. /tmp holds nothing large.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=0700,uid=10005,gid=10005
     volumes:
+      - api-scratch:/data/scratch
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     ports:
       - "127.0.0.1:${DEV_HTTP_PORT:-8037}:8000"
+    networks: [default, db_net, metrics_api]
     depends_on:
       migrate: {condition: service_completed_successfully}
     healthcheck:
@@ -146,11 +212,18 @@ services:
       context: ../..
       target: cpu
     command: ["specivo-speech", "realtime"]
+    env_file: *env-file
     environment:
-      <<: *db-env
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}realtime
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      DEVICE: cpu   # the CPU image: this container's engines are CPU engines
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-hf-token, *no-db-files, *no-webhook-files, *no-s3-files, *no-hf-file]
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}realtime
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_REALTIME:-dev-realtime-password}
+      REALTIME_HOST: 0.0.0.0
       REALTIME_PORT: "8000"
+      MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
     volumes:
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
@@ -165,6 +238,7 @@ services:
     pids_limit: 256
     ports:
       - "127.0.0.1:${DEV_REALTIME_PORT:-8038}:8000"
+    networks: [default, db_net, metrics_realtime]
     depends_on:
       migrate: {condition: service_completed_successfully}
     healthcheck:
@@ -185,22 +259,45 @@ services:
     # default), plus WORKER_FINISH_GRACE_SECS (10 s) for a job storing its result; the
     # stop grace period leaves 10 s more for the hand-back and the exit. Raise them together.
     stop_grace_period: 50s
+    env_file: *env-file
     environment:
-      <<: *db-env
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:-dev-worker-password}
+      SCRATCH_DIR: /data/scratch
+      BLOB_LOCAL_DIR: /data/blobs
+      MODELS_DIR: /models
+      MODELS_READ_ONLY: "true"
       DEVICE: cpu
       COMPUTE_TYPE: int8
-      TORCH_NUM_THREADS: ${TORCH_NUM_THREADS:-}
-      WORKER_POOLS: inference   # no ffmpeg here: uploads are decoded in the media service
-      MODELS_READ_ONLY: "true"
+      # Chunks Whisper decodes at once. The default, 16, needs about 8 GB of working memory with
+      # whisper-small, so a machine with 8 GB would not offer the model at all. 4 needs about
+      # 2 GB and costs a CPU no speed.
+      WHISPER_BATCH_SIZE: 4
+      WORKER_POOLS: ${DAEMON_WORKER_POOLS:-inference}   # no ffmpeg here: uploads are decoded in the media service
+    # Read-only root. Models are read from /models, results go to the blob store; with S3 the
+    # copy of a job's input is on this disk-backed volume. /tmp: small library caches.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=0700,uid=10005,gid=10005
     volumes:
+      - daemon-scratch:/data/scratch
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models:ro
     # An internal network with PostgreSQL only: the daemon makes no outbound calls
     # (webhooks go out from the housekeeper). With S3, add a network that reaches the
     # endpoint.
-    networks: [daemon_db]
+    networks: [daemon_db, metrics_daemon]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     depends_on:
       migrate: {condition: service_completed_successfully}
 
@@ -213,9 +310,11 @@ services:
       target: cpu
     # An entrypoint, so the arguments given to `run` are the command's.
     entrypoint: ["specivo-speech", "models"]
+    env_file: *env-file
     environment:
+      <<: [*no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-db-files, *no-webhook-files, *no-s3-files, *no-otel-headers]
+      MODELS_DIR: /models
       DEVICE: cpu
-      HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
     volumes:
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models
 
@@ -230,10 +329,15 @@ services:
       target: api
     command: ["specivo-speech", "housekeeper"]
     stop_grace_period: 30s
+    env_file: *env-file
     environment:
-      <<: *db-env
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-hf-token, *no-db-files, *no-hf-file]
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}housekeeper
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_HOUSEKEEPER:-dev-housekeeper-password}
+      BLOB_LOCAL_DIR: /data/blobs
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=10005,gid=10005
@@ -245,6 +349,13 @@ services:
     memswap_limit: 512m
     volumes:
       - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs   # BLOB_STORE=local: it deletes expired content
+    networks: [default, db_net, metrics_housekeeper]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     depends_on:
       migrate: {condition: service_completed_successfully}
 
@@ -264,12 +375,18 @@ services:
       target: api
     command: ["specivo-speech", "daemon"]
     stop_grace_period: 50s
+    env_file: *env-file
     environment:
-      <<: *db-env
-      POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}media
-      POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_POOLER: ${DATABASE_POOLER:-none}
+      DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
+      IDLE_EXIT_AFTER_SECS: "0"   # a media worker or a restarting daemon never takes the idle exit
+      <<: [*role-env, *dev-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
+      DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}media
+      DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_MEDIA:-dev-media-password}
       WORKER_POOLS: media
       SCRATCH_DIR: /data/scratch
+      BLOB_LOCAL_DIR: /data/blobs
       MEDIA_THREADS: "1"
     read_only: true
     # Scratch: a disk-backed volume, not tmpfs (tmpfs counts against the memory
@@ -279,30 +396,67 @@ services:
     # container has no capabilities (no device nodes) and no-new-privileges (no setuid).
     tmpfs:
       - /tmp:size=16m,mode=0700,uid=10005,gid=10005
+    volumes:
+      - media-scratch:/data/scratch
+      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 64
     cpus: 1
     mem_limit: 1536m
     memswap_limit: 1536m
-    volumes:
-      - media-scratch:/data/scratch
-      # BLOB_STORE=local: the worker reads uploads and writes the recognition audio
-      # (read-write). With S3, drop this mount and add a network that reaches the endpoint.
-      - ${SPEECH_DATA_DIR:-blobs}${SPEECH_DATA_DIR:+/blobs}:/data/blobs
-    # An internal network with PostgreSQL only: nothing else, no way out.
-    networks: [media_db]
+    # An internal network with PostgreSQL only: nothing else, no way out. metrics_media is
+    # internal too and holds only this worker and Prometheus.
+    networks: [media_db, metrics_media]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9400/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     depends_on:
       migrate: {condition: service_completed_successfully}
 
 volumes:
-  postgres_data:
   blobs:
+  api-scratch:
+  daemon-scratch:
   media-scratch:
 
 networks:
   default:
-  media_db:
-    internal: true
+  # The database's networks. External: the database (or its pooler) is attached to them
+  # (`docker network create --internal speech_media_db`, then `docker network connect
+  # speech_media_db <database>`; the same for the others). compose.postgres.yml and
+  # compose.pgbouncer.yml turn them into internal networks of this project instead.
+  # db_net: the API, the realtime worker, the housekeeper and migrate. daemon_db and media_db:
+  # one each for the inference daemon and the media worker, so neither shares a network
+  # with another speech service. A database that is not a container on this host cannot be
+  # attached to them: use compose.pgbouncer.yml, whose PgBouncer joins them and reaches the
+  # database over db_net.
+  db_net:
+    external: true
+    name: ${SPEECH_DB_NETWORK:-speech_db}
   daemon_db:
+    external: true
+    name: ${SPEECH_DAEMON_DB_NETWORK:-speech_daemon_db}
+  media_db:
+    external: true
+    name: ${SPEECH_MEDIA_DB_NETWORK:-speech_media_db}
+  # Metrics: one internal network per service, holding only that service and Prometheus
+  # (deploy/observability), so Prometheus reaches each probe port while no two services
+  # share a network they did not share anyway. Never one shared metrics network: a Docker
+  # network does not filter ports, and the media worker (untrusted files) must not reach
+  # the other services' ports.
+  # Named after the project, so several local stacks can run side by side:
+  # specivo-speech-dev_metrics_<service> for make dev-up.
+  metrics_api:
+    internal: true
+  metrics_realtime:
+    internal: true
+  metrics_daemon:
+    internal: true
+  metrics_housekeeper:
+    internal: true
+  metrics_media:
     internal: true

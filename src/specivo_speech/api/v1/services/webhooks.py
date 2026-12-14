@@ -1,7 +1,7 @@
 """Webhook endpoints and deliveries: register, change, rotate, ping, list, redeliver.
 
 The API never calls a receiver: it checks a URL (syntax, scheme and every address the
-host resolves to, ``webhooks.egress``) and writes rows; the housekeeper delivers. A
+host resolves to, ``net.egress``) and writes rows; the housekeeper delivers. A
 signing secret is made here, sealed with ``SPEECH_SECRET_KEY`` and answered once.
 """
 
@@ -37,23 +37,33 @@ from specivo_speech.api.v1.schemas.webhooks import (
     WebhookEndpointWithSecret,
 )
 from specivo_speech.api.v1.services import audit_trail
+from specivo_speech.api.v1.services.webhook_sends import SendLimit
+from specivo_speech.core import webhook_events as events
 from specivo_speech.core.ids import new_id
 from specivo_speech.core.secrets import SecretBox, SecretUnavailable, secret_box
 from specivo_speech.core.settings import Settings
 from specivo_speech.core.tenant import TenantContext
+from specivo_speech.net import egress
 from specivo_speech.store.engine import abegin
 from specivo_speech.store.repos import tenants, webhook_deliveries, webhook_endpoints
 from specivo_speech.store.repos.audit import Action
 from specivo_speech.store.repos.webhook_deliveries import DeliveryFilter, NewDelivery
 from specivo_speech.store.repos.webhook_endpoints import NewEndpoint, Rotation
 from specivo_speech.store.rows import WebhookDeliveryRow, WebhookEndpointRow
-from specivo_speech.webhooks import egress, events, signing
+from specivo_speech.webhooks import signing
 
 # A deployment without SPEECH_SECRET_KEY: try again once it is set.
 _UNAVAILABLE_RETRY_SECS = 300
 
 
 def _box(settings: Settings) -> SecretBox:
+    if not settings.webhooks_enabled:
+        raise retry_later(
+            503,
+            ErrorCode.WEBHOOKS_UNAVAILABLE,
+            "Webhooks are off in this deployment.",
+            _UNAVAILABLE_RETRY_SECS,
+        )
     current, previous = settings.secret_keys()
     box = secret_box(current, previous)
     if box is None:
@@ -296,9 +306,8 @@ def _ping(conn: Connection, tenant: TenantContext, endpoint_id: uuid.UUID) -> We
     return webhook_deliveries.add(conn, tenant, new)
 
 
-async def test(tenant: TenantContext, endpoint_id: uuid.UUID) -> WebhookDelivery:
-    async with abegin(tenant) as conn:
-        return webhook_delivery(await conn.run_sync(_ping, tenant, endpoint_id))
+async def test(tenant: TenantContext, endpoint_id: uuid.UUID, limit: SendLimit) -> WebhookDelivery:
+    return webhook_delivery(await limit.send(tenant, _ping, endpoint_id))
 
 
 # -- a job's endpoint ---------------------------------------------------------------
@@ -318,13 +327,14 @@ def check_job_endpoint(conn: Connection, tenant: TenantContext, endpoint_id: uui
 
 
 async def list_deliveries(tenant: TenantContext, query: WebhookDeliveryQuery) -> WebhookDeliveryList:
-    if query.job_id is not None and query.file_id is not None:
-        raise bad_request("Pass either job_id or file_id, not both.")
+    subjects = [i for i in (query.job_id, query.file_id, query.transcript_id) if i is not None]
+    if len(subjects) > 1:
+        raise bad_request("Pass only one of job_id, file_id and transcript_id.")
     filters = paging.digest(query.model_dump(mode="json", exclude={"limit", "cursor"}))
     before = paging.decode_id(query.cursor, filters)
     where = DeliveryFilter(
         endpoint_id=query.endpoint_id,
-        subject_id=query.job_id or query.file_id,
+        subject_id=subjects[0] if subjects else None,
         status=query.status.value if query.status else None,
     )
     async with abegin(tenant) as conn:
@@ -363,7 +373,6 @@ def _redeliver(conn: Connection, tenant: TenantContext, delivery_id: uuid.UUID) 
     return webhook_deliveries.add(conn, tenant, new)
 
 
-async def redeliver(tenant: TenantContext, delivery_id: uuid.UUID) -> WebhookDelivery:
+async def redeliver(tenant: TenantContext, delivery_id: uuid.UUID, limit: SendLimit) -> WebhookDelivery:
     """A new delivery of the same event (same ``webhook-id``, same body) to the same endpoint."""
-    async with abegin(tenant) as conn:
-        return webhook_delivery(await conn.run_sync(_redeliver, tenant, delivery_id))
+    return webhook_delivery(await limit.send(tenant, _redeliver, delivery_id))

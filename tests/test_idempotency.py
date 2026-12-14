@@ -18,6 +18,9 @@ from specivo_speech.store.types import utc_after
 from tests.conftest import Tenant, auth_headers, other_headers
 from tests.v1 import CONTENT, error, upload
 
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
+
 
 def _h(key: str, headers: dict[str, str] | None = None) -> dict[str, str]:
     return {**(headers or auth_headers()), "Idempotency-Key": key}
@@ -116,6 +119,7 @@ class TestFiles:
         monkeypatch.setattr(test_settings, "max_upload_bytes", 1024)
         assert (await _upload(client, "retry-me", b"too long")).status_code == 201
 
+    @pytest.mark.pg_only  # a second transaction inside the first
     async def test_a_key_taken_over_while_the_request_ran_answers_as_a_second_request(
         self, client: AsyncClient, north: Tenant, monkeypatch
     ) -> None:
@@ -234,10 +238,15 @@ class TestRaces:
         real = service.store_upload
         held_during: list[bool] = []
 
+        def held() -> bool:
+            with begin() as conn:
+                return idempotency.is_held(conn, north.context, idempotency.KeyRef("files.create", "slow"))
+
         async def slow(*args, **kwargs):
             await asyncio.sleep(1.5)
-            with begin() as conn:
-                held_during.append(idempotency.is_held(conn, north.context, idempotency.KeyRef("files.create", "slow")))
+            # In a thread: on the loop's own it would wait for the write lock of a renewal that
+            # only the loop can finish.
+            held_during.append(await asyncio.to_thread(held))
             return await real(*args, **kwargs)
 
         monkeypatch.setattr(service, "store_upload", slow)

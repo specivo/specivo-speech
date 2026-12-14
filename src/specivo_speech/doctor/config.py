@@ -77,3 +77,27 @@ def migrate_on_start(enabled: bool, is_owner: bool | None) -> Result:
     if is_owner is False:
         return failed(name, "MIGRATE_ON_START=true with a data role: start-up cannot migrate (no DDL rights)")
     return warned(name, "MIGRATE_ON_START=true: this process connects as a role that may change the schema")
+
+
+def db_url(url: str | None, migration_url: str | None, pooler: str) -> Result:
+    """``DATABASE_URL`` and ``MIGRATION_DATABASE_URL``: PostgreSQL, no credentials, and no
+    startup ``options`` behind a pooler (PgBouncer refuses unknown startup parameters)."""
+    from specivo_speech.core.settings_database import parse_database_url
+
+    name = "db_url"
+    if url is None:
+        return failed(name, "DATABASE_URL is not set")
+    try:
+        address = parse_database_url(url, "DATABASE_URL")
+        if migration_url is not None:
+            parse_database_url(migration_url, "MIGRATION_DATABASE_URL")
+    except ValueError as exc:
+        return failed(name, str(exc))
+    if pooler != "none" and address.param("options") is not None:
+        return warned(
+            name,
+            "DATABASE_URL sets options= behind a pooler: PgBouncer refuses it unless ignore_startup_parameters "
+            "or track_extra_parameters lists it; set per-role settings with ALTER ROLE ... SET instead",
+        )
+    extra = ", MIGRATION_DATABASE_URL" if migration_url is not None else ""
+    return passed(name, f"DATABASE_URL{extra}: PostgreSQL, no credentials in the URL")

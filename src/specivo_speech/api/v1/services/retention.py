@@ -36,11 +36,11 @@ def _beyond_cap(location: str, field: str, cap: int | None, unit: str) -> None:
     )
 
 
-def check_ttl(settings: Settings, ttl_seconds: int | None) -> None:
-    """An upload's ``ttl_seconds`` within the deployment's source cap."""
+def check_ttl(settings: Settings, ttl_seconds: int | None, location: str = "form") -> None:
+    """An upload's (or a fetch's, ``location="body"``) ``ttl_seconds`` within the deployment's source cap."""
     cap = settings.retention_limits().cap_secs("source_hours")
     if ttl_seconds is not None and cap is not None and ttl_seconds > cap:
-        _beyond_cap("form", "ttl_seconds", cap, "seconds")
+        _beyond_cap(location, "ttl_seconds", cap, "seconds")
 
 
 def check_transcript_days(settings: Settings, days: int | None, field: str = "retention.transcript_days") -> None:

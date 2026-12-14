@@ -38,7 +38,8 @@ S3_KEY_PREFIX=speech/                     # optional, when the bucket is shared
 - Leave the two key settings empty to use boto3's own credential chain: `AWS_*` variables,
   shared credentials files, or an instance or pod role.
 - `S3_CA_BUNDLE` names a CA file when a private certificate authority signed the endpoint's
-  certificate.
+  certificate. It reaches the containers that hold the S3 keys (the API, the inference daemon,
+  the media worker and the housekeeper), so the file must be mounted into each of them.
 - Uploads larger than one part (`S3_PART_SIZE_MB`, 16 MiB) go up as a multipart upload that is
   aborted on any error. The largest blob is 10,000 parts (about 156 GiB at 16 MiB).
 - The media worker needs the endpoint on its network. Attach the endpoint, or a proxy that
@@ -56,6 +57,7 @@ data sits under one prefix:
 | Key | What |
 |---|---|
 | `t/<tenant_id>/files/<file_id>/content` | An upload, or a recognition copy made from one |
+| `t/<tenant_id>/files/<file_id>/content-<attempt_id>` | A file fetched by URL. Each attempt of a fetch writes under its own key; the file's row names the one that won |
 | `t/<tenant_id>/transcripts/<transcript_id>.json.zst` | A transcript: zstd-compressed JSON, never changed once written |
 | `t/<tenant_id>/work/<job_id>/<stage>.json` | A stage checkpoint, deleted when the job ends |
 
@@ -72,12 +74,13 @@ still succeeds: the failure is logged and the sweep removes the blob later.
 A thread of the housekeeper (since 0.2.0; the daemons ran it before) removes blobs that no row
 needs. Expired content is deleted by the retention sweep
 ([Retention and deletion](retention.md)); this sweep catches what is left behind. Only one
-housekeeper of a deployment sweeps per interval (a PostgreSQL advisory lock); the others skip that interval. The first run comes 60 s
+housekeeper of a deployment sweeps per interval (a run lease, [Run leases](database.md#run-leases)); the others skip that interval. The first run comes 60 s
 after start, then every `BLOB_SWEEP_SECS` (3600). `0` turns it off.
 
 A run deletes, once they are older than `BLOB_ORPHAN_GRACE_SECS` (24 hours):
 
-- file blobs whose row is gone or `deleted`;
+- file blobs whose row is gone or `deleted`, or names another key (left by a fetch attempt that
+  was cut off);
 - transcript blobs whose row is gone, for example transcripts deleted with their job;
 - checkpoint blobs whose job is no longer queued or running;
 - unfinished writes: local `.tmp` files and open S3 multipart uploads under `<S3_KEY_PREFIX>t/`.
@@ -108,13 +111,32 @@ deleted when its step ends, on errors too. When `SCRATCH_DIR` is empty, the base
 `specivo-speech-scratch` in the system's temporary directory.
 
 - Size it for the largest upload, per running job. The media worker also needs room for the
-  converted audio; it checks the free space before it copies a file in and retries later when
-  there is too little.
+  audio it writes; it checks the free space before it copies a file in, and again for what it will
+  write once the file is probed, and retries later when there is too little.
 - A daemon killed during a copy leaves its directory behind. At start, every daemon removes the
   directories of workers that are stopped, unknown or not seen for two job leases.
 - The media worker's own job directories are private (mode 0700) and removed after each job.
   The compose examples give it a disk-backed volume, `media-scratch`, on `/data/scratch`. Do not
   use tmpfs for it: tmpfs counts against the container's memory limit.
+
+### Uploads
+
+The API spools an upload to the directory `TMPDIR` names while it arrives, then writes it to the
+blob store. The compose examples point `TMPDIR` at a disk-backed volume, `api-scratch`, on
+`/data/scratch`, and run the API with a read-only root (added in 0.4.0).
+
+- **Size:** `MAX_CONCURRENT_UPLOADS` x `MAX_UPLOAD_BYTES` in the worst case, 8 x 2 GiB = 16 GiB
+  with the defaults. With `BLOB_STORE=local` the blob store needs room for the stored copies
+  besides. Memory is the wrong place for this: tmpfs counts against the container's memory limit.
+- **When it is full**, the upload that finds no room gets 503 `busy` with `Retry-After` and the API
+  logs an error. Its spooled part is freed at once, other requests go on, and the next try works
+  when running uploads have ended. A full blob store directory (`BLOB_STORE=local`) answers the
+  same.
+- When `TMPDIR` is not a directory the API may write to, the API does not start and says so. A full
+  one does not prevent the start. The API never falls back to another directory; `doctor` checks
+  it (`upload_spool`).
+- The spooled files have no name in the directory, so nothing is left after a crash and nothing
+  needs to be backed up.
 
 ## Logs
 

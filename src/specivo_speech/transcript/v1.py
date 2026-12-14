@@ -29,7 +29,11 @@ VERSION = 1
 # The values the service writes today; readers treat any other value as unknown.
 STAGES = ("prepare", "vad", "language_id", "recognition", "alignment", "diarization", "punctuation")
 STAGE_REASONS = ("not_requested", "not_needed", "native", "no_model", "failed", "no_turn", "not_finished")
-SEGMENT_FLAGS = ("forced_cut", "overlap", "low_confidence")
+# Flags of a re-timed transcript's segments, and its warning (added in 0.4.0).
+EDITED = "edited"
+EDITED_RANGE_OVERLAP = "edited_range_overlap"
+TEXT_NOT_TRIMMED = "text_not_trimmed"
+SEGMENT_FLAGS = ("forced_cut", "overlap", "low_confidence", EDITED, EDITED_RANGE_OVERLAP)
 WARNING_CODES = (
     "word_timings_unavailable",
     "diarization_unavailable",
@@ -41,6 +45,7 @@ WARNING_CODES = (
     "language_uncertain",
     "mixed_language_suspected",
     "languages_merged",
+    TEXT_NOT_TRIMMED,
 )
 
 WordTimings = Literal["native", "aligned", "unavailable", "failed", "not_requested"]
@@ -169,7 +174,7 @@ class Segment(BaseModel):
     speaker: str | None = Field(description="An id from `speakers`, or null without diarization.")
     language: str | None = Field(description="The language the segment was routed to and recognised as.")
     text: str = Field(description="Display text, NFC, single spaces.")
-    text_raw: str | None = Field(description="The recogniser's plain form, or null.")
+    text_raw: str | None = Field(description="The recogniser's plain form, or null (always in a re-timed transcript).")
     confidence: float | None = Field(ge=0, le=1, description="Comparable only within one recogniser.")
     words: list[Word] | None = Field(description="Null when unknown; never an empty list standing in for unknown.")
     word_timings: WordTimings = Field(
@@ -179,7 +184,9 @@ class Segment(BaseModel):
     flags: list[str] = Field(
         default_factory=list,
         description="`forced_cut` (cut without a pause), `overlap` (another speaker talks at the same time), "
-        "`low_confidence`.",
+        "`low_confidence`. Added in 0.4.0, in a re-timed transcript: `edited` (an edited range touches the segment; "
+        "the words in it are gone), `edited_range_overlap` (an edited range touches the segment, or may, and "
+        "its words have no usable times: its text is kept whole and may hold what the range removed).",
         json_schema_extra={"items": {"type": "string", "x-known-values": list(SEGMENT_FLAGS)}},
     )
 
@@ -196,6 +203,9 @@ class TranscriptWarning(BaseModel):
         description="The languages it concerns (`mixed_language_suspected`, `languages_merged`). Added in 0.2.0.",
     )
     segments: int | None = Field(default=None, ge=0, description="How many segments it concerns.")
+    segment_ids: list[int] | None = Field(
+        default=None, description="The segments it concerns, by id (`text_not_trimmed`). Added in 0.4.0."
+    )
     ranges: list[Range] | None = None
 
 

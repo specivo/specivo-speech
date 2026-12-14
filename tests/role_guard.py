@@ -11,7 +11,7 @@ guard. For each statement it works out
 - **which privileges it needs** (``needs``): SELECT on every table it reads; INSERT,
   UPDATE (per column) or DELETE on its target; UPDATE on at least one column of every
   table it locks (``FOR UPDATE``/``FOR SHARE``: PostgreSQL asks for that); EXECUTE on
-  ``audit_log_expire``;
+  the owner's functions (``store.roles.EXECUTE``);
 
 and fails the test (``RoleGuardError``) when the role of ``store.roles.MATRIX`` lacks one.
 So the whole suite shows the matrix is enough for what the processes do, and a query that
@@ -41,10 +41,11 @@ from specivo_speech.store import roles
 from specivo_speech.store.tables import metadata
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "specivo_speech"
+_FUNCTIONS = sorted({function for granted in roles.EXECUTE.values() for function in granted})
 _TABLES = {t.name for t in metadata.sorted_tables} | {"alembic_version"}
 
 MEDIA_JOBS = ("media_job", "conversion_job", "edit_job", "media_steps")
-INFERENCE_JOBS = ("transcribe_job", "inference")
+INFERENCE_JOBS = ("transcribe_job", "inference", "remote_job")
 AUTH = ("api/auth.py", "api/v1/security.py", "api/rate_limit.py")
 
 
@@ -118,7 +119,7 @@ _LOCK = re.compile(r"\bFOR (?:NO KEY )?(?:UPDATE|SHARE)|\bFOR KEY SHARE", re.I)
 
 class _Needs(dict):
     def add(self, table: str, privilege: str) -> None:
-        if table in _TABLES or table == "audit_log_expire":
+        if table in _TABLES or table in _FUNCTIONS:
             self.setdefault(table, set()).add(privilege)
 
 
@@ -152,7 +153,7 @@ def _insert(found: _Needs, sql: str, table: str, columns: str) -> None:
 
 def needs(sql: str, compiled_statement: Any) -> dict[str, set[str]]:
     """table -> privileges: ``SELECT``, ``INSERT(col)``, ``UPDATE(col)``, ``DELETE``,
-    ``LOCK`` (UPDATE on some column), ``EXECUTE`` (on ``audit_log_expire``)."""
+    ``LOCK`` (UPDATE on some column), ``EXECUTE`` (on one of the owner's functions)."""
     found = _Needs()
     _reads(found, sql, compiled_statement)
     if (m := _INSERT.match(sql)) is not None:
@@ -162,8 +163,9 @@ def needs(sql: str, compiled_statement: Any) -> dict[str, set[str]]:
             found.add(m.group(1), f"UPDATE({column})")
     elif (m := _DELETE.match(sql)) is not None:
         found.add(m.group(1), "DELETE")
-    if "audit_log_expire(" in sql:
-        found.add("audit_log_expire", "EXECUTE")
+    for function in _FUNCTIONS:
+        if f"{function}(" in sql:
+            found.add(function, "EXECUTE")
     if _LOCK.search(sql) is None:
         for privileges in found.values():
             privileges.discard("LOCK")

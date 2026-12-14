@@ -4,37 +4,108 @@
 # claims inference jobs from the same queue and can be switched off when it has none
 # (IDLE_EXIT_AFTER_SECS and the units in systemd/). Needs the NVIDIA container toolkit.
 #
+# Settings: the .env next to this file reaches the daemon and the models service (env_file),
+# except what is blanked below. The pool holds no schema owner's password and no other role's.
 # Run it from this directory with its own .env (see .env.example in the repository root):
 #   docker compose -f compose.pool.yml up -d
 #   docker compose -f compose.pool.yml run --rm models install MODEL_ID... --device cuda
 #
 # What the always-on deployment must provide
-# - PostgreSQL reachable from this machine over a private link (VPN, private network or a
-#   tunnel), as POSTGRES_HOST / POSTGRES_PORT / POSTGRES_DB below. Never the public
-#   internet without TLS: libpq reads PGSSLMODE and PGSSLROOTCERT from the environment
-#   (verify-full against the system's certificate authorities by default below), so TLS
-#   needs no setting of the service itself.
+# - PostgreSQL (or its PgBouncer) reachable from this machine over a private link (VPN,
+#   private network or a tunnel), as DATABASE_URL in .env, without credentials. Never the
+#   public internet without TLS: put it in the URL, verified against the system's
+#   certificate authorities by default (PGSSLMODE=verify-full, PGSSLROOTCERT=system below:
+#   libpq applies them where the URL sets nothing). For a private authority mount its file
+#   and set PGSSLROOTCERT (or sslrootcert= in the URL) to its path in the container; on a
+#   link that is private and already encrypted, PGSSLMODE=disable. Through PgBouncer set
+#   DATABASE_POOLER to its pool mode (transaction: the daemon polls every QUEUE_POLL_SECS
+#   instead of LISTEN); `specivo-speech doctor` checks both.
 # - The role `speech_worker` (DB_ROLE_PREFIX) with its password in SPEECH_DB_PASSWORD_WORKER,
 #   made by `specivo-speech roles grant --create` on the always-on side. This file never
 #   holds the schema owner's password or any other role's.
 # - S3-compatible object storage as the blob store (BLOB_STORE=s3 and the S3_* values in
 #   .env): a local directory cannot be shared between two hosts. The always-on side must
 #   use the same bucket.
-# - The same models installed here as on the CPU workers. The API routes a job only to
-#   models that every live inference worker has, and sets pools by workload, not by
-#   hardware: while both a CPU daemon and this daemon run, either may claim a job. To make
-#   the GPU the only inference worker while it is up, stop the CPU daemon (see
+# - A pool of its own for this machine when a CPU daemon runs too: DAEMON_WORKER_POOLS=gpu
+#   in this .env, DAEMON_WORKER_POOLS=cpu and INFERENCE_POOLS=gpu:on_demand,cpu in the
+#   always-on one. The API then plans each job for one pool, on the models of that pool
+#   alone, and a job for this one waits until the machine is up. Without them both daemons
+#   serve the one pool `inference`: either may claim a job, and the API routes only to
+#   models that every live worker of the pool has, so install the same models on both (see
 #   docs/operators/gpu-machine.md).
 #
 # Data directory: SPEECH_DATA_DIR/models holds the models, as in the other profiles
 # (MODELS_HOST_DIR overrides it); no blobs and no database live here.
+
+x-env-file: &env-file
+  - path: .env
+    required: false
+
+# The daemon holds only its own role's password, the object storage keys and the model
+# hub token is not its (the models service holds it). No webhook key (no remote-engines
+# overlay here), so a remote-engine job on the pool cannot open a vendor credential (accepted;
+# see the GPU machine guide).
+# The API offers only the models every live worker of a pool has: while this machine shares
+# its pool with a worker that has remote engines on, the API stops offering the remote models
+# there. In a pool of its own (DAEMON_WORKER_POOLS) this machine takes none away (see the GPU
+# machine guide).
+x-no-db-secrets: &no-db-secrets
+  DATABASE_PASSWORD: ""
+  SPEECH_DB_PASSWORD_API: ""
+  SPEECH_DB_PASSWORD_WORKER: ""
+  SPEECH_DB_PASSWORD_MEDIA: ""
+  SPEECH_DB_PASSWORD_REALTIME: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER: ""
+x-no-webhook-secrets: &no-webhook-secrets
+  SPEECH_SECRET_KEY: ""
+  SPEECH_PREVIOUS_SECRET_KEYS: ""
+x-no-s3-keys: &no-s3-keys
+  S3_ACCESS_KEY_ID: ""
+  S3_SECRET_ACCESS_KEY: ""
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
+  AWS_SESSION_TOKEN: ""
+
+x-no-otel-headers: &no-otel-headers
+  OTEL_EXPORTER_OTLP_HEADERS: ""
+  OTEL_EXPORTER_OTLP_TRACES_HEADERS: ""
+  OTEL_EXPORTER_OTLP_METRICS_HEADERS: ""
+  OTEL_EXPORTER_OTLP_LOGS_HEADERS: ""
+
+x-no-hf-token: &no-hf-token
+  HF_TOKEN: ""
+# A *_FILE setting follows its secret: a service gets it from the .env only when it holds that
+# secret (the anchors below mirror the ones above, one per secret). S3_CA_BUNDLE is not a secret:
+# it goes wherever the S3 keys go. The schema owner's file and the role files belong to migrate
+# alone: a long-running service takes its own password from the compose file (the role's
+# variable), and DATABASE_PASSWORD_FILE would win over it. A file a service needs must be mounted
+# into it (see the compose.override.yml example in the settings guide).
+x-no-db-files: &no-db-files
+  DATABASE_PASSWORD_FILE: ""
+  SPEECH_DB_PASSWORD_API_FILE: ""
+  SPEECH_DB_PASSWORD_WORKER_FILE: ""
+  SPEECH_DB_PASSWORD_MEDIA_FILE: ""
+  SPEECH_DB_PASSWORD_REALTIME_FILE: ""
+  SPEECH_DB_PASSWORD_HOUSEKEEPER_FILE: ""
+
+x-no-webhook-files: &no-webhook-files
+  SPEECH_SECRET_KEY_FILE: ""
+  SPEECH_PREVIOUS_SECRET_KEYS_FILE: ""
+
+x-no-s3-files: &no-s3-files
+  S3_ACCESS_KEY_ID_FILE: ""
+  S3_SECRET_ACCESS_KEY_FILE: ""
+  S3_CA_BUNDLE: ""
+
+x-no-hf-file: &no-hf-file
+  HF_TOKEN_FILE: ""
+
 x-daemon-env: &daemon-env
   DB_ROLE_PREFIX: ${DB_ROLE_PREFIX:-speech_}
-  POSTGRES_USER: ${DB_ROLE_PREFIX:-speech_}worker
-  POSTGRES_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
-  POSTGRES_DB: ${POSTGRES_DB:-transcribe}
-  POSTGRES_HOST: ${POSTGRES_HOST:?set POSTGRES_HOST to the database of the always-on deployment}
-  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  DATABASE_USER: ${DB_ROLE_PREFIX:-speech_}worker
+  DATABASE_PASSWORD: ${SPEECH_DB_PASSWORD_WORKER:?set SPEECH_DB_PASSWORD_WORKER}
+  DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL to the database of the always-on deployment}
+  DATABASE_POOLER: ${DATABASE_POOLER:-none}
   MIGRATE_ON_START: "false"
   # The probe port (/metrics, /healthz, /readyz; no key) is not published: only containers
   # on this Docker network reach it (the health check). To scrape it from another host,
@@ -56,27 +127,26 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 512
+    env_file: *env-file
     environment:
-      <<: *daemon-env
+      REMOTE_ENGINES_ENABLED: "false"   # remote engines are off in this profile: they need the cpu-server stack
+      SCRATCH_DIR: ""   # no scratch volume here: the default (the container's own disk)
+      <<: [*daemon-env, *no-db-secrets, *no-webhook-secrets, *no-hf-token, *no-db-files, *no-webhook-files, *no-hf-file]
       DEVICE: ${DEVICE:-cuda}
       COMPUTE_TYPE: ${COMPUTE_TYPE:-float16}
-      WORKER_POOLS: inference
+      WORKER_POOLS: ${DAEMON_WORKER_POOLS:-inference}
+      MODELS_DIR: /models
       MODELS_READ_ONLY: "true"
       # Object storage of the always-on deployment (required: a local directory is not shared).
       BLOB_STORE: s3
       S3_BUCKET: ${S3_BUCKET:?set S3_BUCKET}
-      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
-      S3_REGION: ${S3_REGION:-us-east-1}
-      S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-path}
-      S3_KEY_PREFIX: ${S3_KEY_PREFIX:-}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
-      # Exit with code 0 after this many seconds without a job (0: never); what the exit
-      # means for the machine is the host unit's decision (systemd/).
-      IDLE_EXIT_AFTER_SECS: ${IDLE_EXIT_AFTER_SECS:-0}
-      # TLS to the database (libpq): verified against the system's certificate authorities
-      # by default. For a private authority mount its file and set PGSSLROOTCERT to its
-      # path; for a link that is private and already encrypted, PGSSLMODE=disable.
+      # Exit with code 99 after IDLE_EXIT_AFTER_SECS without a job (0 in .env: never); the host
+      # unit reads this code (systemd/run-gpu-daemon.sh).
+      IDLE_EXIT_CODE: ${IDLE_EXIT_CODE:-99}
+      # TLS to the database (libpq's defaults; a parameter in DATABASE_URL wins): verified
+      # against the system's certificate authorities unless .env says otherwise.
       PGSSLMODE: ${PGSSLMODE:-verify-full}
       PGSSLROOTCERT: ${PGSSLROOTCERT:-system}
     volumes:
@@ -105,8 +175,10 @@ services:
     entrypoint: ["specivo-speech", "models"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    env_file: *env-file
     environment:
+      <<: [*no-db-secrets, *no-webhook-secrets, *no-s3-keys, *no-db-files, *no-webhook-files, *no-s3-files, *no-otel-headers]
       DEVICE: ${DEVICE:-cuda}
-      HF_TOKEN: ${HF_TOKEN:-}   # gated models only, with --accept-terms
+      MODELS_DIR: /models
     volumes:
       - ${MODELS_HOST_DIR:-${SPEECH_DATA_DIR:-.}/models}:/models

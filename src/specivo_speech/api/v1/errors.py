@@ -77,7 +77,9 @@ class ErrorCode(StrEnum):
     FORMAT_UNAVAILABLE = "format_unavailable"
     PRIORITY_NOT_ALLOWED = "priority_not_allowed"
     INVALID_RANGES = "invalid_ranges"  # edits: ranges that conflict, or with the recording (added in 0.2.0)
-    PRESET_UNAVAILABLE = "preset_unavailable"  # the media workers' ffmpeg lacks the encoder (added in 0.3.0)
+    PRESET_UNAVAILABLE = "preset_unavailable"  # the media workers' ffmpeg lacks the encoder or muxer (added in 0.3.0)
+    URL_NOT_ALLOWED = "url_not_allowed"  # fetch by URL: off, or the URL is not on the allow-list (added in 0.4.0)
+    POLICY_FORBIDS_REMOTE = "policy_forbids_remote"  # a pinned remote model the policy does not allow (0.4.0)
     # 429 (added in 0.3.0: rate limits, quotas, admission control)
     RATE_LIMITED = "rate_limited"
     QUOTA_EXCEEDED = "quota_exceeded"
@@ -87,7 +89,9 @@ class ErrorCode(StrEnum):
     # 503
     NOT_READY = "not_ready"
     BUSY = "busy"
-    WEBHOOKS_UNAVAILABLE = "webhooks_unavailable"  # the deployment has no SPEECH_SECRET_KEY
+    WEBHOOKS_UNAVAILABLE = "webhooks_unavailable"  # no SPEECH_SECRET_KEY, or webhooks are turned off
+    URL_FETCH_UNAVAILABLE = "url_fetch_unavailable"  # fetch by URL is on without SPEECH_SECRET_KEY (added in 0.4.0)
+    REMOTE_ENGINES_UNAVAILABLE = "remote_engines_unavailable"  # vendor credentials without SPEECH_SECRET_KEY (0.4.0)
     # 504 (recognize)
     DEADLINE_EXCEEDED = "deadline_exceeded"
 
@@ -232,6 +236,17 @@ def invalid_params(fields: Iterable[FieldError]) -> ApiError:
 
 def bad_request(message: str) -> ApiError:
     return ApiError(400, ErrorCode.BAD_REQUEST, message)
+
+
+def rate_limited(retry_after: int, headers: dict[str, str] | None = None) -> ApiError:
+    """429 ``rate_limited``; ``retry_after`` in seconds."""
+    return ApiError(
+        429,
+        ErrorCode.RATE_LIMITED,
+        "Too many requests; retry after the time in Retry-After.",
+        retryable=True,
+        headers={**(headers or {}), "Retry-After": str(retry_after)},
+    )
 
 
 def retry_later(status: int, code: ErrorCode, message: str, secs: int = RETRY_AFTER_SECS) -> ApiError:

@@ -1,0 +1,17 @@
+# Overlay on compose.yml for deploy/local with --profile realtime.
+# Prometheus joins each service's own metrics network, specivo-speech-dev_metrics_<service>
+# (SPEECH_METRICS_NETWORKS sets the prefix: the deployment's value), and scrapes
+# targets/local-realtime.yml. Start the deployment first, then:
+#   docker compose -f deploy/observability/compose.yml \
+#     -f deploy/observability/profiles/local-realtime.yml -p speech-observability up -d
+services:
+  prometheus:
+    volumes:
+      - ./targets/local-realtime.yml:/etc/prometheus/targets/local-realtime.yml:ro
+    networks:
+      - metrics_realtime
+
+networks:
+  metrics_realtime:
+    external: true
+    name: ${SPEECH_METRICS_NETWORKS:-specivo-speech-dev_metrics}_realtime

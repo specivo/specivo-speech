@@ -47,7 +47,8 @@ flowchart LR
   failed belongs to no live row, so the blob sweep removes it after `BLOB_ORPHAN_GRACE_SECS`.
 - **Everything that holds the audio goes with it.** Deleting an upload deletes its recognition
   copy and its conversions (and theirs). An edit's `delete_source` deletes the source and every
-  file made from it, except the edit's own output. A delete that a queued or running job would
+  file made from it, except the edit's own output; with `retime_transcript_id` (added in 0.4.0)
+  also the transcript the edit re-timed, on the same receipt. A delete that a queued or running job would
   lose its input to is refused (`409 file_in_use`), and an edit whose source is still read
   deletes nothing and reports `source_in_use`.
 - **Tombstones keep no client data.** A deleted file stays as a row with `status: deleted`,
@@ -85,6 +86,7 @@ with `GET /v1/deletion-receipts/{id}` (its own tenant only). Receipts expire too
    already in flight stored afterwards, until one check has run 24 hours after the purge.
 
 The tenant's `usage_records` are kept: they hold counts and durations for billing, no content.
+They are deleted after `RETENTION_USAGE_MONTHS` (13 whole months), like every tenant's.
 A purge cannot be undone.
 
 ## What deletion cannot reach

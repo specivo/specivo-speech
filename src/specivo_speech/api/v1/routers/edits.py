@@ -62,17 +62,20 @@ async def create_edit(
     request: Request, principal: Writer, settings: ApiSettings, store: Blobs, idempotency_key: IdempotencyKey = None
 ) -> JSONResponse:
     """Remove parts of an uploaded file (`file_id`) by time range: `silence` (default), `beep` or `cut`,
-    with `pad_ms` and `fade_ms`, into one audio output (`output`: `same` or a conversion preset). An
+    with `pad_ms` and `fade_ms`, into one audio output (`output`: `same`, a conversion preset or, since
+    0.4.0, a `format` of your own), or one per channel with `channels: split` (added in 0.4.0). An
     operation may name segments of a transcript of the file instead of a range (`segment_ids` with
     `transcript_id`, added in 0.3.0). A media
     worker decodes the stream once, edits the samples, encodes, and checks the output before the job
     succeeds: every silenced range measures silent (no sample above -80 dBFS, less a guard at each edge
     for lossy codecs), every beep range holds its tone, and the length is the source's less the cuts.
-    `result.output_file_ids` names the output (`role: edited`), `result.time_map` maps the source's
+    `result.output_file_ids` names the output or outputs (`role: edited`), `result.time_map` maps the source's
     timeline onto it, `result.applied` lists the ranges as they ran. With `delete_source: true` the input
-    is deleted when the job succeeds (`result.deletion_receipt`). `DELETE /v1/jobs/{id}` deletes the
-    output, never the input. `GET /v1/edits/{id}/time-map` returns the time map again, also from an
-    earlier file of a chain of edits. Answers 202 with the job and its `Location`."""
+    is deleted when the job succeeds (`result.deletion_receipt`). With `retime_transcript_id` (added in
+    0.4.0) the job also makes the transcript of the output from a transcript of the file, without what was
+    said in the edited ranges (`result.retimed_transcript_id`). `DELETE /v1/jobs/{id}` deletes the
+    outputs and that new transcript, never the input. `GET /v1/edits/{id}/time-map` returns the
+    time map again, also from an earlier file of a chain of edits. Answers 202 with the job and its `Location`."""
     idem = IdempotentCreate(principal.tenant, edits.OPERATION, idempotency_key, settings)
     answer = await edits.create(request, principal.tenant, principal.key_id, idem, store)
     return answer.response()

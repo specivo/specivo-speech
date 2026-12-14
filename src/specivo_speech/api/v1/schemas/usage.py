@@ -64,6 +64,10 @@ class UsageList(ResponseModel):
     start: datetime = Field(alias="from", serialization_alias="from")
     end: datetime = Field(alias="to", serialization_alias="to")
     group_by: list[str]
+    records_from: datetime | None = Field(
+        description="Usage records from before this time (the start of a UTC month) may already be deleted: "
+        "sums of an earlier period may be incomplete. Null: the deployment deletes none by age. Added in 0.4.0."
+    )
     data: list[UsageRow]
 
 
@@ -88,8 +92,12 @@ class QuotaUse(ResponseModel):
     queued_audio_hours: float = Field(description="Probed, or estimated from the size before the probe.")
     audio_hours_today: float = Field(description="Batch audio of the UTC day: finished jobs plus open ones.")
     audio_hours_this_month: float = Field(description="Batch audio of the UTC month: finished plus open jobs.")
-    recognize_seconds_today: float
-    storage_gb: float
+    recognize_seconds_today: float = Field(
+        description="Recognize audio of the UTC day, calls in flight included when a quota applies."
+    )
+    storage_gb: float = Field(
+        description="Stored files plus the expected outputs of queued and running conversions and edits, in GB."
+    )
 
 
 class Quotas(ResponseModel):

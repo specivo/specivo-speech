@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import Field
 
 from specivo_speech.api.v1.schemas.common import ResponseModel, open_string
+from specivo_speech.api.v1.schemas.output_formats import FormatInfo
 
 KINDS = ("recognizer", "aligner", "diarizer", "vad", "language_id", "punctuator")
 
@@ -64,7 +65,10 @@ class ModelResource(ResponseModel):
         "`language_detection`, `max_chunk_ms`, `recognize`, `streaming`, ...; aligner: `word_unit`; diarizer: "
         "`max_speakers`, `overlap`."
     )
-    pools: list[str] = Field(description="The pools whose running workers all have it installed.")
+    pools: list[str] = Field(
+        description="The inference pools that can run it: every running worker of the pool has it installed, or "
+        "the last worker of a pool that is started on demand had it."
+    )
     devices: list[ModelDevice]
     licence: ModelLicence
     gated: bool = Field(description="Its terms had to be accepted on the model hub to install it.")
@@ -73,15 +77,20 @@ class ModelResource(ResponseModel):
 
 
 class ModelList(ResponseModel):
-    """The models that running workers have installed (catalogue entries)."""
+    """The models that running workers have installed (catalogue entries), and those of the pools
+    that are started on demand."""
 
     data: list[ModelResource]
 
 
 class PoolInfo(ResponseModel):
     name: str
-    available: str = open_string(("now", "on_demand"), "`now`: a worker of the pool is running.")
-    workers: int
+    available: str = open_string(
+        ("now", "on_demand"),
+        "`now`: a worker of the pool is running. `on_demand` (sent since 0.4.0): none is, and a job for the pool "
+        "waits until one starts.",
+    )
+    workers: int = Field(description="The pool's running workers.")
 
 
 class LanguageCoverage(ResponseModel):
@@ -128,15 +137,17 @@ class PresetInfo(ResponseModel):
     )
     status: str = open_string(
         ("available", "unavailable", "unknown"),
-        "`available`: every running media worker that checked its ffmpeg has the preset's encoder. "
+        "`available`: every running media worker that checked its ffmpeg can write the preset: it has the encoder "
+        "and the container format (for `playback`, WebM). "
         "`unavailable`: one of them lacks it; a conversion or edit that writes the preset is refused with "
         "`preset_unavailable`. `unknown`: no running media worker has checked yet; a job waits for one.",
     )
 
 
 class Capabilities(ResponseModel):
-    """What this deployment can run now: the models every running inference worker has
-    installed (any of them may take a job). The planner routes only to these models."""
+    """What this deployment can run now: for each inference pool, the models every running worker of
+    the pool has installed (any of them may take its jobs). The planner routes only to these models,
+    and runs all stages of a job in one pool (`models[].pools`)."""
 
     transcript_format_versions: list[int]
     pools: list[PoolInfo]
@@ -148,4 +159,9 @@ class Capabilities(ResponseModel):
     conversion_presets: list[PresetInfo] = Field(
         default_factory=list,
         description="The conversion presets and whether the media workers' ffmpeg can write each. Added in 0.3.0.",
+    )
+    conversion_formats: list[FormatInfo] = Field(
+        default_factory=list,
+        description="The custom output formats (`format` of a conversion or an edit's output): what each takes, and "
+        "whether the media workers can write it. Added in 0.4.0.",
     )

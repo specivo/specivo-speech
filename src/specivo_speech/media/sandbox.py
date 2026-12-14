@@ -28,16 +28,22 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from specivo_speech.core.error_text import OwnMessage
 from specivo_speech.media import launcher, runner
 
 log = logging.getLogger("media.sandbox")
 
 MODES = ("required", "best_effort", "off")
+# What ``off`` means to somebody who runs the service on a computer of their own.
+OFF_WARNING = (
+    "Media tools run without a sandbox (MEDIA_SANDBOX=off; only Linux has one): ffmpeg reads every file with "
+    "the rights of your account. Transcribe only files you trust, and keep ffmpeg up to date"
+)
 _PR_SET_DUMPABLE = 4
 _PR_SET_CHILD_SUBREAPER = 36
 
 
-class SandboxUnavailable(RuntimeError):
+class SandboxUnavailable(OwnMessage, RuntimeError):
     """``MEDIA_SANDBOX=required`` on a system without Landlock."""
 
 

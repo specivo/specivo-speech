@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from specivo_speech.core.ids import new_id
 from specivo_speech.queue import failures, recovery
 from specivo_speech.queue.config import QueueConfig
-from specivo_speech.queue.wakeup import ListeningWaiter, PollingWaiter, make_waiter
+from specivo_speech.queue.wakeup import ListeningWaiter, LocalWaiter, PollingWaiter, make_waiter
 from specivo_speech.store import engine as store_engine
 from specivo_speech.store import guard
 from specivo_speech.store.engine import begin
@@ -28,6 +28,9 @@ from specivo_speech.store.types import utc_after
 from tests import helpers
 from tests.conftest import Tenant
 
+# Also run through PgBouncer (make test-pgbouncer) and on SQLite (SPEECH_TEST_DB=sqlite).
+pytestmark = [pytest.mark.pgbouncer, pytest.mark.both_dialects]
+
 OTHER_WORKER = uuid.UUID("01900000-0000-7000-8000-000000000002")
 
 
@@ -36,7 +39,9 @@ def _job(tenant: Tenant, priority: int = 5, max_attempts: int = 3, pool: str = "
         return jobs.create(
             conn,
             tenant.context,
-            jobs.NewJob(id=new_id(), request={}, priority=priority, max_attempts=max_attempts, pool=pool),
+            jobs.NewJob(
+                id=new_id(), request={}, priority=priority, max_attempts=max_attempts, pool=pool, trace_parent=None
+            ),
         ).id
 
 
@@ -53,8 +58,7 @@ def _expire_leases() -> None:
 
 
 def _claim_or_none(worker: uuid.UUID = helpers.WORKER, pools: tuple[str, ...] = ("inference",)):
-    with begin() as conn:
-        return claiming.claim_next(conn, pools, claiming.Claimant(worker, 300))
+    return helpers.claim_or_none(worker, pools)
 
 
 def _recover(max_lease_losses: int = 3) -> list:
@@ -125,6 +129,12 @@ class TestClaim:
             t.join()
         assert len(taken) == len(set(taken)) == 20
 
+    def test_a_job_queued_before_the_databases_clock_was_set_back_is_claimed(self, north: Tenant) -> None:
+        """The tests' claim waits the step out, as a worker's next poll does."""
+        job_id = _job(north)
+        helpers.set_run_after(job_id, -0.2)
+        assert helpers.claim().id == job_id
+
 
 class TestPools:
     def test_a_worker_claims_only_its_pools(self, north: Tenant) -> None:
@@ -145,7 +155,9 @@ class TestPools:
 
     def test_the_new_jobs_default_pool_is_inference(self, north: Tenant) -> None:
         with begin() as conn:
-            job = jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
+            job = jobs.create(
+                conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference", trace_parent=None)
+            )
         assert job.pool == "inference"
 
 
@@ -161,7 +173,13 @@ def _planned(
             conn,
             tenant.context,
             jobs.NewJob(
-                id=new_id(), request={}, plan=plan, pool="inference", priority=priority, primary_model_id=recognizer
+                id=new_id(),
+                request={},
+                plan=plan,
+                pool="inference",
+                priority=priority,
+                primary_model_id=recognizer,
+                trace_parent=None,
             ),
         ).id
     if ago:
@@ -446,6 +464,8 @@ class TestFailure:
         assert _get(north, job.id).status == "running"
 
 
+@pytest.mark.pg_only
+@pytest.mark.listen
 class TestWakeUps:
     """NOTIFY per pool when a job becomes claimable; LISTEN wakes a waiting worker."""
 
@@ -469,7 +489,9 @@ class TestWakeUps:
         listener = self._listener("inference")
         try:
             with pytest.raises(RuntimeError), begin() as conn:
-                jobs.create(conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference"))
+                jobs.create(
+                    conn, north.context, jobs.NewJob(id=new_id(), request={}, pool="inference", trace_parent=None)
+                )
                 raise RuntimeError("roll back")
             assert listener.wait(0.3) is False
         finally:
@@ -544,11 +566,11 @@ class TestWakeUps:
         assert waiter.wait(0.5, threading.Event()) is False
         assert time.monotonic() - begun >= 0.45 and Broken.calls == 1  # waited, did not spin
 
-    def test_listen_off_or_another_dialect_polls(self) -> None:
+    def test_the_waiter_fits_the_database(self) -> None:
         from sqlalchemy import create_engine
 
         assert isinstance(make_waiter(QueueConfig(listen=False), store_engine.sync_engine()), PollingWaiter)
-        assert isinstance(make_waiter(QueueConfig(), create_engine("sqlite://")), PollingWaiter)
+        assert isinstance(make_waiter(QueueConfig(), create_engine("sqlite://")), LocalWaiter)
         assert isinstance(make_waiter(QueueConfig(), store_engine.sync_engine()), ListeningWaiter)
 
     def test_a_pool_name_is_a_plain_identifier(self) -> None:
@@ -574,8 +596,8 @@ class TestConstraints:
             {"finished_at": datetime.now(UTC)},
             {"priority": 10},
             {"status": "paused"},
-            {"pool": "Media"},
-            {"pool": "media-1"},
+            pytest.param({"pool": "Media"}, marks=pytest.mark.pg_only),  # a regular expression
+            pytest.param({"pool": "media-1"}, marks=pytest.mark.pg_only),
             {"pool": ""},
             {"handbacks": -1},
         ],
@@ -610,6 +632,7 @@ class TestTenants:
 
 
 class TestSweep:
+    @pytest.mark.pg_only  # SKIP LOCKED
     def test_a_job_locked_by_another_transaction_is_skipped(self, north: Tenant, db: Engine) -> None:
         _job(north)
         job = helpers.claim()

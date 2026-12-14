@@ -1,9 +1,8 @@
 """Free room in a media daemon's scratch directory, checked before work that writes there.
 
 One check for every step of the ``media`` pool: before the input is copied in (its
-size, and for a recognition copy its largest output), and once the input is probed,
-for what a conversion or an edit writes (outputs and their checked copies, an edit's
-working PCM). Too little room is ``ScratchFull``: the job is retried later, with no
+size), and once the input is probed, for what the job writes (a recognition copy, outputs
+and their checked copies, an edit's working PCM). Too little room is ``ScratchFull``: the job is retried later, with no
 attempt counted as a failure of the file.
 
 The check is not a reservation. A media daemon runs one job at a time and each media

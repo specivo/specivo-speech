@@ -44,6 +44,8 @@ class JobStatus(StrEnum):
 # What a client sees of a failed job (queue.failures, queue.recovery).
 JOB_ERROR_CODES = (
     "source_missing",
+    "transcript_missing",
+    "retime_failed",
     "unsupported_input",
     "format_not_allowed",
     "no_audio_stream",
@@ -111,6 +113,7 @@ WARNING_CODES = (
     "languages_merged",
     "range_clamped",
     "source_in_use",
+    "text_not_trimmed",
 )
 
 
@@ -151,6 +154,11 @@ class TranscriptionSettings(ResponseModel):
     word_timings: WordTimings
     diarization: DiarizationSettings
     retention: RetentionSettings
+    processing: str | None = open_string(
+        ("any", "local"),
+        "The request's `processing` (`any` or `local`); absent on jobs submitted before 0.4.0. Added in 0.4.0.",
+        default=None,
+    )
 
 
 class JobExpiry(ResponseModel):
@@ -182,8 +190,8 @@ class JobOutput(ResponseModel):
     channel: int | None = Field(
         default=None, description="With `channels: split`: the source channel it holds, from 0; else null."
     )
-    container: str = open_string(("webm", "ogg", "m4a", "flac"), "The output's container.")
-    codec: str = open_string(("opus", "aac", "flac"), "The output's codec, as a probe names it.")
+    container: str = open_string(("webm", "ogg", "m4a", "flac", "mp3", "wav"), "The output's container.")
+    codec: str = open_string(("opus", "aac", "flac", "mp3", "pcm_s16le"), "The output's codec, as a probe names it.")
     sample_rate: int
     channels: int
     bitrate_kbps: int | None = Field(default=None, description="The target bit rate of a lossy codec.")
@@ -214,7 +222,9 @@ class TimeMap(ResponseModel):
     job_id: uuid.UUID
     source_file_id: uuid.UUID | None
     output_file_id: uuid.UUID | None = Field(
-        default=None, description="The output the map is for, when the job wrote one output."
+        default=None,
+        description="The output the map is for, when the job wrote one output; null with several "
+        "(`channels: split`), which share it.",
     )
     source_duration_ms: int | None = Field(description="Null when the source's duration is not known.")
     output_duration_ms: int
@@ -227,18 +237,54 @@ class TimeMap(ResponseModel):
     )
 
 
+class RemoteUsage(ResponseModel):
+    """What a transcription sent to one remote engine (added in 0.4.0)."""
+
+    vendor: str
+    model: str = Field(description="The catalogue id of the remote model.")
+    calls: int = Field(
+        ge=0,
+        description="Calls that sent audio to the vendor, over every attempt of the job: one per chunk, retries "
+        "and failed calls included.",
+    )
+    failed_calls: int = Field(
+        default=0,
+        ge=0,
+        description="Of `calls`, those that failed after the audio was sent (a timeout, a broken connection, an "
+        "error answer or one that could not be read); the vendor may still bill them.",
+    )
+    audio_ms: int = Field(
+        ge=0,
+        description="Audio in milliseconds: what the vendor billed for a call that succeeded (at most a little over "
+        "the chunk), what was sent for a failed one.",
+    )
+    cost_micros: int | None = Field(
+        default=None,
+        description="Millionths of `currency`: the vendor's figures, else estimates (`cost_estimated`), for the calls "
+        "that succeeded; failed calls carry no cost. Null when no cost is known.",
+    )
+    currency: str | None = None
+    cost_estimated: bool = False
+
+
 class JobResult(ResponseModel):
     transcript_id: uuid.UUID | None = Field(default=None, description="Transcriptions: the transcript.")
     transcript_expires_at: datetime | None = Field(
         default=None,
-        description="Transcriptions: when retention deletes the transcript (`request.expiry.transcript_days` after "
+        description="Transcriptions, and since 0.4.0 edits with `retime_transcript_id`: when retention deletes the "
+        "transcript (`request.expiry.transcript_days` after "
         "it was stored; then `GET /v1/transcripts/{id}` answers 410 `transcript_expired`). Null when the transcript "
         "is kept until deleted, or is already gone. Added in 0.3.0.",
+    )
+    remote_usage: list[RemoteUsage] | None = Field(
+        default=None,
+        description="Transcriptions that ran a stage on a remote engine: per vendor and model, the calls, the audio "
+        "sent and the cost. Absent when nothing left the deployment. Added in 0.4.0.",
     )
     output_file_ids: list[uuid.UUID] | None = Field(
         default=None,
         description="Conversions: the output files (`role: converted`), one, or one per channel in channel order "
-        "with `channels: split`. Edits: the one output (`role: edited`). Added in 0.2.0.",
+        "with `channels: split`. Edits: the same with `role: edited` (several since 0.4.0). Added in 0.2.0.",
     )
     outputs: list[JobOutput] | None = Field(
         default=None,
@@ -259,6 +305,11 @@ class JobResult(ResponseModel):
     )
     deletion_receipt: DeletionReceipt | None = Field(
         default=None, description="Edits with `delete_source`: what was deleted. Added in 0.2.0."
+    )
+    retimed_transcript_id: uuid.UUID | None = Field(
+        default=None,
+        description="Edits with `retime_transcript_id`: the new transcript, on the output's timeline; null without "
+        "the option. Added in 0.4.0.",
     )
 
 
@@ -286,6 +337,10 @@ class JobWarning(ResponseModel):
         description="The languages it concerns (`mixed_language_suspected`, `languages_merged`). Added in 0.2.0.",
     )
     segments: int | None = Field(default=None, description="How many segments it concerns. Added in 0.2.0.")
+    segment_ids: list[int] | None = Field(
+        default=None,
+        description="The segments it concerns, by id in the job's transcript (`text_not_trimmed`). Added in 0.4.0.",
+    )
 
 
 class JobStage(ResponseModel):
@@ -337,7 +392,8 @@ class JobResource(ResponseModel):
         "`model`; `models`: for the alignment the aligner of every language, for the recognition only the "
         "languages routed to another recogniser than `model`; `rule`: `pin`, `deployment[<n>]`, `tier`, "
         "`tier:nearest`, `coverage`, `recognizer` (the detector is the recogniser), `default`). Added in 0.2.0: "
-        "the `language_id` stage, and `candidates` and `code_switching` when the request gave them. The shape "
+        "the `language_id` stage, and `candidates` and `code_switching` when the request gave them. Added in 0.4.0: "
+        "`pool`, the inference pool that runs the job. The shape "
         "may grow inside `/v1`.",
     )
     input_file_id: uuid.UUID | None

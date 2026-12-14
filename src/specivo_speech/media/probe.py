@@ -23,14 +23,26 @@ from pathlib import Path
 from typing import Any
 
 from specivo_speech.core import conversions
+from specivo_speech.core.error_text import safe_error
 from specivo_speech.core.errors import MediaRefused
 from specivo_speech.media.formats import FILE_PROBE, FILE_STREAMS, looks_like_playlist
 from specivo_speech.media.policy import MediaPolicy
-from specivo_speech.media.runner import INPUT, LIMIT_REASONS, Arg, Tool, ToolCall, ToolFailed, ToolIO, run_media_tool
+from specivo_speech.media.runner import (
+    INPUT,
+    LIMIT_REASONS,
+    Arg,
+    Tool,
+    ToolCall,
+    ToolFailed,
+    ToolIO,
+    ToolLimits,
+    run_media_tool,
+)
 
 log = logging.getLogger("media.probe")
 
 _HEAD_BYTES = 512
+_MATROSKA = "matroska,webm"
 _ESTIMATED_DURATION = conversions.ESTIMATED_DURATION_CONTAINERS
 
 
@@ -55,6 +67,30 @@ class AudioStream:
 
 
 @dataclass(frozen=True)
+class Start:
+    """Where a player starts to count, in seconds of the file's own timestamps (``media.start``).
+    Added in 0.4.0."""
+
+    zero: float  # what a player shows as 0
+    lowest: float  # the first timestamp of any stream: what ffmpeg counts from
+    # How much later the chosen audio stream starts: the silence at the start of every output.
+    offset_ms: int = 0
+    # With an offset or damage: the first sample that decodes, later than the stream's when packets are damaged.
+    first: float = 0.0
+    # How much later than their timestamps the samples before ``settled`` are written (or earlier):
+    # damaged packets among them leave holes, and what follows them is then at its own time.
+    behind: float = 0.0
+    settled: float = 0.0
+    damaged: bool = False  # packets at the start are: a run goes by the frames that decode, also without an offset
+    counts: bool = False  # ffmpeg's count is not a player's: a run has to count from ``zero`` itself
+
+    @property
+    def sounds(self) -> float:
+        """A run that starts before this writes the silence before the audio."""
+        return max(self.first + self.behind, self.settled)
+
+
+@dataclass(frozen=True)
 class MediaInfo:
     """A probe's result, as stored in a file's ``media`` column."""
 
@@ -65,6 +101,17 @@ class MediaInfo:
     has_video: bool
     # The duration is a guess (from a bit rate): no output is held against it. Not stored.
     duration_estimated: bool = False
+    # The file's first timestamp, from which ffmpeg counts (often a few ms below 0). Not stored.
+    # None: the headers do not tell (a video).
+    start_ms: int | None = None
+    # Where a player's time 0 is and how late the audio starts (``media.start``). Not stored.
+    # None: not measured, as in a file with one stream, where both are its first sample.
+    start: Start | None = None
+
+    @property
+    def offset_ms(self) -> int:
+        """How much later than a player's time 0 the chosen audio stream starts."""
+        return self.start.offset_ms if self.start is not None else 0
 
     def with_duration(self, duration_ms: int | None) -> MediaInfo:
         return replace(self, duration_ms=duration_ms, duration_estimated=False)
@@ -94,6 +141,14 @@ def _ms(value: object) -> int | None:
     except (TypeError, ValueError):
         return None
     return round(secs * 1000) if math.isfinite(secs) and secs >= 0 else None
+
+
+def _start_ms(value: object) -> int | None:
+    try:
+        secs = float(str(value))
+    except (TypeError, ValueError):
+        return None
+    return round(secs * 1000) if math.isfinite(secs) else None
 
 
 def parse(document: bytes) -> MediaInfo:
@@ -127,6 +182,7 @@ def parse(document: bytes) -> MediaInfo:
         audio=found,
         has_video=any(isinstance(s, dict) and s.get("codec_type") == "video" for s in streams),
         duration_estimated=duration is not None and container in _ESTIMATED_DURATION,
+        start_ms=_start_ms(fmt.get("start_time")),
     )
 
 
@@ -146,9 +202,9 @@ def refuse_playlists(path: Path) -> None:
         raise MediaRefused("format_not_allowed", "playlist or manifest")
 
 
-def _refusal(exc: ToolFailed) -> MediaRefused:
+def refusal(exc: ToolFailed) -> MediaRefused:
     if exc.reason in LIMIT_REASONS:
-        return MediaRefused("media_limit_exceeded", f"probe {exc.reason}")
+        return MediaRefused("media_limit_exceeded", f"probe {exc.reason}", limit=exc.reason)
     if exc.reason == "crash":
         return MediaRefused("unsupported_input", "probe crashed", crashed=True)
     if "not on whitelist" in exc.result.stderr:
@@ -171,9 +227,23 @@ def _run(path: Path, workdir: Path, policy: MediaPolicy, stop: Callable[[], bool
     except ToolFailed as exc:
         if exc.reason == "signal":
             raise
-        log.debug("ffprobe refused a file: %s", exc.result.stderr[-2000:])
-        raise _refusal(exc) from exc
+        log.debug("ffprobe refused a file: %s", safe_error(exc))
+        raise refusal(exc) from exc
     return result.stdout
+
+
+def show(info: MediaInfo, args: list[str], limits: ToolLimits, io: ToolIO, stop: Callable[[], bool] | None) -> bytes:
+    """What ffprobe shows of a file probed as ``info`` (its packets). The decoder list would stop it
+    at a stream that is not audio: such a file is read by its headers, and nothing is decoded."""
+    others = info.stream_count > len(info.audio)
+    guard, first = (FILE_STREAMS, ["-nofind_stream_info"]) if others else (FILE_PROBE, [])
+    try:
+        return run_media_tool(ToolCall(Tool.FFPROBE, [*first, *args, "-i", INPUT], guard, limits), io, stop).stdout
+    except ToolFailed as exc:
+        if exc.reason == "signal":
+            raise
+        log.debug("ffprobe did not list a file's packets: %s", safe_error(exc))
+        raise refusal(exc) from exc
 
 
 def probe(path: Path, workdir: Path, policy: MediaPolicy, stop: Callable[[], bool] | None = None) -> MediaInfo:
@@ -185,7 +255,11 @@ def probe(path: Path, workdir: Path, policy: MediaPolicy, stop: Callable[[], boo
     headers = _run(path, workdir, policy, stop, full=False)
     if not _only_audio(headers):
         return parse(headers)
-    return parse(_run(path, workdir, policy, stop, full=True))
+    info = parse(_run(path, workdir, policy, stop, full=True))
+    if info.container == _MATROSKA and info.duration_ms is not None and parse(headers).duration_ms is None:
+        # The header states none (a live recording): ffprobe took it from the bit rate.
+        return replace(info, duration_estimated=True)
+    return info
 
 
 def check(info: MediaInfo, policy: MediaPolicy) -> None:

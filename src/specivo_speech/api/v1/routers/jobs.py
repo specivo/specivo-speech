@@ -85,11 +85,11 @@ async def cancel_job(principal: Writer, job_id: uuid.UUID) -> JSONResponse:
         extra_responses={200: {"description": "The job, `queued` again.", "headers": _LOCATION}},
     ),
 )
-async def retry_job(principal: Writer, settings: ApiSettings, job_id: uuid.UUID) -> JSONResponse:
+async def retry_job(principal: Writer, settings: ApiSettings, store: Blobs, job_id: uuid.UUID) -> JSONResponse:
     """Back to `queued` with the same request and fresh attempts. Only a `failed` job whose input
     file still exists; else 409 `job_not_retryable`. Admitted again like a new job (added in 0.3.0):
     the tenant's queue limits and audio quotas apply."""
-    return (await jobs.retry(principal.tenant, job_id, settings)).response()
+    return (await jobs.retry(principal.tenant, job_id, settings, store)).response()
 
 
 @router.delete(
@@ -149,7 +149,8 @@ async def list_job_events(
 async def get_job_transcript(
     principal: Reader, store: Blobs, settings: ApiSettings, job_id: uuid.UUID, options: TranscriptOptions
 ) -> Response:
-    """The same as `GET /v1/transcripts/{result.transcript_id}`. 409 `transcript_not_ready` while the
+    """The same as `GET /v1/transcripts/{result.transcript_id}`; of an edit (added in 0.4.0), the
+    transcript it re-timed (`result.retimed_transcript_id`). 409 `transcript_not_ready` while the
     job is queued or running (retryable, with `Retry-After`); 409 `transcript_unavailable` when it
     failed or was cancelled; 410 `transcript_expired` or `transcript_deleted` once the transcript was
     deleted (added in 0.2.0)."""

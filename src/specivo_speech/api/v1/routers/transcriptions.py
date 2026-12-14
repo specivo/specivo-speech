@@ -56,6 +56,7 @@ REQUEST_BODY = {
                 "alignment_unavailable",
                 "diarization_unavailable",
                 "priority_not_allowed",
+                "policy_forbids_remote",
             ),
             503: ("not_ready",),
         },
@@ -75,8 +76,8 @@ async def create_transcription(
     and the options as a JSON part (`options`) for one-call clients. The request is checked as it will
     run (the tenant's default language filled in, the model of each stage chosen from what the running
     workers have installed, see `GET /v1/capabilities`); everything that can be refused is refused here
-    with 422 (503 `not_ready` while no inference worker runs). Answers 202 with the job, `status:
+    with 422 (503 `not_ready` while no worker that could run it is running). Answers 202 with the job, `status:
     queued`, and its `Location`; follow it there."""
     idem = IdempotentCreate(principal.tenant, transcriptions.OPERATION, idempotency_key, settings)
-    answer = await transcriptions.create(request, principal.tenant, principal.key_id, store, idem)
+    answer = await transcriptions.create(request, principal, store, idem)
     return answer.response()
