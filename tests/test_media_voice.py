@@ -193,6 +193,7 @@ def test_a_clock_that_goes_back_drops_nothing(work: Path) -> None:
     assert abs(_edited_ms(source) - 9000) < 100 and abs(_converted_ms(source) - 10_000) < 100
 
 
+@media_samples.FFMPEG_8_0
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="macOS ignores the address space limit")
 @pytest.mark.parametrize(("what", "fits", "too_long"), [("transcription", 3600, 9000), ("edit", 600, 1200)])
 def test_the_gaps_that_fit_in_the_default_memory(work: Path, what: str, fits: int, too_long: int) -> None:

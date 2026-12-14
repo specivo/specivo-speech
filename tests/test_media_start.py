@@ -114,6 +114,7 @@ def test_a_tone_is_where_the_picture_changes(work: Path, suffix: str, late: floa
     assert {name: at for name, at in made.items() if abs(at - flash) > close} == {}
 
 
+@media_samples.FFMPEG_8_0
 @pytest.mark.parametrize("suffix", ["mp4", "mkv", "webm", "ts"])
 def test_audio_that_starts_first_has_no_silence_before_it(work: Path, suffix: str) -> None:
     """In MPEG-TS it starts with its priming, which a player plays before the picture (and in
@@ -136,6 +137,7 @@ def test_the_offset_is_measured_to_the_millisecond(work: Path, suffix: str, expe
     assert min(abs(offset - ms) for ms in expected) <= 1
 
 
+@media_samples.FFMPEG_8_0
 @pytest.mark.parametrize("suffix", CONTAINERS)
 def test_a_video_without_an_offset_has_none(work: Path, suffix: str) -> None:
     assert _measured(_filmed(work, suffix, 0.0, secs=2, flash_secs=1)).offset_ms == 0
@@ -243,6 +245,7 @@ def test_a_change_of_the_sample_rate_adds_the_silence_once(
     assert abs(_length(audio) - 7050) < 60
 
 
+@media_samples.FFMPEG_8_0
 def test_a_clip_over_a_change_of_the_sample_rate(work: Path) -> None:
     changing = media_samples.rate_change(work.parent / "r.mp3")
     for suffix in ("mkv", "ts"):
@@ -392,6 +395,7 @@ def test_silence_that_does_not_fit_in_the_tools_memory_is_refused(work: Path) ->
     assert caught.value.code == "media_limit_exceeded"
 
 
+@media_samples.FFMPEG_8_0
 def test_audio_without_damage_is_not_taken_for_damaged(work: Path) -> None:
     """ffmpeg says something of the picture, whose decoder is not allowed, in any video."""
     for suffix in CONTAINERS:
@@ -402,6 +406,7 @@ def test_audio_without_damage_is_not_taken_for_damaged(work: Path) -> None:
         assert [frame.graph for frame in frames].count(True) == 1 and start._behind(frames)[0] == 0.0
 
 
+@media_samples.FFMPEG_8_0
 def test_no_offset_leaves_the_command_as_it_is(work: Path) -> None:
     source = _filmed(work, "webm", 0.0, secs=2, flash_secs=1)
     info = start.measured(source, media_probe.probe(source, work, POLICY), 0, POLICY)

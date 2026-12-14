@@ -9,6 +9,8 @@ whose names lie about their container, a file with more streams than accepted.
 
 from __future__ import annotations
 
+import re
+import shutil
 import struct
 import subprocess
 from collections.abc import Callable, Iterator
@@ -18,6 +20,20 @@ import pytest
 
 # A documentation address (RFC 5737): never routed.
 NETWORK_URL = "http://192.0.2.10/segment.ts"
+
+
+def _ffmpeg_is_8_0() -> bool:
+    if shutil.which("ffmpeg") is None:
+        return False
+    shown = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, check=False).stdout
+    return re.match(r"ffmpeg version n?8\.0\b", shown) is not None
+
+
+# ffmpeg 8.0 (7.1 and 8.1 do not): at the end of a file with Opus in WebM or Matroska it writes "Error
+# parsing Opus packet header", so undamaged audio counts as damaged and starts up to 7 ms later; a clip
+# over a change of the sample rate is refused; a long gap takes more memory. The images have 7.1, and
+# the CI job ``test-media`` runs every media test on it.
+FFMPEG_8_0 = pytest.mark.xfail(_ffmpeg_is_8_0(), reason="known differences of ffmpeg 8.0", strict=False)
 
 
 def _ffmpeg(*args: str) -> None:
