@@ -108,7 +108,7 @@ jobs:
       - name: Run tests
         run: uv run --frozen pytest -q
 
-  # Every media test on the ffmpeg that the images have: the base image of the Dockerfile
+  # The media tests on the ffmpeg that the images have: the base image of the Dockerfile
   # (PYTHON_IMAGE; update both together) with its distribution's ffmpeg. The runner's own ffmpeg,
   # which the other jobs use, is another version.
   test-media:
@@ -133,8 +133,9 @@ jobs:
           # The uv of the Dockerfile's UV_IMAGE; update both together.
           version: "0.10.4"
       - run: uv sync --frozen --extra server --extra local --extra daemon-cpu --extra s3 --extra dev
+      # Without the tests of the media job: they need PostgreSQL's row locks, and the job "test" has them.
       - name: Media tests
-        run: uv run --frozen pytest -q tests/test_media_*.py
+        run: uv run --frozen pytest -q tests/test_media_*.py --deselect tests/test_media_job.py
 
   # The tests marked both_dialects again, on SQLite (the single-user local profile): a file in
   # a temporary directory, no database server and no S3 server.

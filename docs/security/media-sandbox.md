@@ -44,7 +44,7 @@ decodes allows audio decoders only.
 On Linux each tool run is started by a small launcher that, before running the tool:
 
 - sets the parent-death signal and checks its parent is still alive;
-- sets resource limits (address space, CPU, file size, no core dumps);
+- sets resource limits (address space, CPU, file size, 8 MB for the stack of a thread, no core dumps);
 - applies **Landlock** rules for exactly this call:
     - the tool may execute and read the system directories;
     - a probe may read its input file;

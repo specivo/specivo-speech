@@ -12,8 +12,7 @@ For several users, a network or more than one machine, run the server processes 
 
 You need Linux or macOS, Python 3.13, [uv](https://docs.astral.sh/uv/) and ffmpeg on the `PATH`.
 It is tested with ffmpeg 7.1 and 8.1. With 8.0 (Ubuntu 26.04 has it) a short WebM recording can start 7 ms
-later than it should, and clips over a change of the sample rate and edits with a gap of many minutes
-can be refused.
+later than it should, and clips over a change of the sample rate can be refused.
 From a checkout:
 
 ```sh
