@@ -93,10 +93,10 @@ log:
 
 - `whisper-large-v3` and `whisper-th-large-v3-combined` on a card of 12 GB or less: set
   `WHISPER_BATCH_SIZE=12` on 12 GB, `8` on 11 GB;
-- `whisper-medium` and `whisper-large-v3-turbo` on a 6 GB card: set `8` or less.
+- `whisper-medium` and `whisper-large-v3-turbo` on a 6 GB card, `whisper-small` on 4 GB: set `8`.
 
 On a 16 GB card, `whisper-large-v3` with a large aligner and the speaker model no longer stays loaded
-together, so each job loads models again; `WHISPER_BATCH_SIZE=10` avoids that. An overlay that sets a
+together, so each job loads models again; `WHISPER_BATCH_SIZE=8` avoids that. An overlay that sets a
 CUDA `memory_mb` from the old estimates must be checked: add its `decode_mb`.
 
 The model pool now also keeps the decode memory free for a model that is already loaded, on every

@@ -7,10 +7,10 @@ it again. What stays loaded is decided by:
 
 - **The budget.** Each loaded model counts its catalogue ``memory_mb`` (what it holds
   after loading: weights and runtime) for the device it loads on (the deployment overlay
-  corrects an estimate). On top of that, every use leaves room for the decode working
+  corrects an estimate). On top of that, a load leaves room for the decode working
   memory (``decode_mb``) of the running job: the largest one among the job's models,
   never summed (a job's stages run one after the other), and only the job's models, not
-  the others kept loaded. Models on the CPU or Apple's MPS count
+  the others kept loaded. A model that is already loaded gets room for its own. Models on the CPU or Apple's MPS count
   against the host budget (``WORKER_MEMORY_BUDGET_MB``; by default ``HOST_SHARE`` of the
   container's memory limit, or of the machine's memory); models on a CUDA card against
   the GPU budget (``WORKER_GPU_MEMORY_BUDGET_MB``; by default ``GPU_SHARE`` of the card).
@@ -540,8 +540,8 @@ class ModelPool:
             evictions = self.stats.evictions.total()
             if not slot.loaded:
                 self._make_room(slot, guest=guest)
-            elif not guest:  # loaded for an earlier job: others may have filled its decode room since
-                self._evict_until(slot, self._decode_reserve(slot))
+            elif not guest:  # others may have filled its decode room since it was loaded
+                self._evict_until(slot, slot.decode_mb)  # its own: the job's other models see to theirs
             if self.stats.evictions.total() > evictions:
                 memory.trim_process_memory()
             if not slot.loaded:

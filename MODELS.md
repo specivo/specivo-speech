@@ -90,7 +90,7 @@ A rule whose model no running worker has is passed over. Pins (`models.recogniti
 | `whisper-base` | 99 languages | fast | 148 MB | cuda 0.95 GB + 0.75 GB decode (measured), cpu 0.65 GB + 5.0 GB decode (measured) | MIT | commercial |
 | `whisper-small` | 99 languages | fast | 486 MB | cuda 1.45 GB + 2.55 GB decode (measured), cpu 1.15 GB + 8.4 GB decode (measured) | MIT | commercial |
 | `whisper-medium` | 99 languages | balanced | 1.53 GB | cuda 2.85 GB + 4.3 GB decode (measured), cpu 1.95 GB + 8.9 GB decode (measured) | MIT | commercial |
-| `whisper-large-v3-turbo` | 100 languages | balanced | 1.62 GB | cuda 3.05 GB + 3.55 GB decode (measured), cpu 2.05 GB + 8.7 GB decode (measured) | MIT | commercial |
+| `whisper-large-v3-turbo` | 100 languages | balanced | 1.62 GB | cuda 3.05 GB + 3.8 GB decode (measured), cpu 2.05 GB + 8.7 GB decode (measured) | MIT | commercial |
 | `whisper-large-v3` | 100 languages | accurate | 3.09 GB | cuda 4.85 GB + 7.35 GB decode (measured), cpu 2.9 GB + 10.2 GB decode (measured) | MIT | commercial |
 
 ### Voice activity

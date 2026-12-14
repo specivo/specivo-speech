@@ -299,7 +299,7 @@ with the same margin:
 | `whisper-base` | 950 | 750 |
 | `whisper-small` | 1450 | 2550 |
 | `whisper-medium` | 2850 | 4300 |
-| `whisper-large-v3-turbo` | 3050 | 3550 |
+| `whisper-large-v3-turbo` | 3050 | 3800 |
 | `whisper-large-v3` | 4850 | 7350 |
 | `whisper-th-large-v3-combined` | 4850 | 7350 |
 | `pyannote-community-1` | 2450 | 0 |
@@ -308,7 +308,7 @@ with the same margin:
 
 Whisper's decode memory also depends on the language: Thai needs more tokens than English for the
 same speech, and large-v3 took about 1.8 GB more for it. The figures of large-v3 and the Thai model
-are for Thai; base, small and medium were measured on English and carry a calculated allowance.
+are for Thai; the others were measured on English and carry a calculated allowance.
 
 The aligners and pyannote keep their working memory on the card until they are unloaded, so it
 counts as loaded. Their figures leave out the CUDA context, which a Whisper model on the same card

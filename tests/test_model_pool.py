@@ -223,6 +223,18 @@ def test_a_loaded_model_gets_its_decode_memory_back_before_it_is_used_again(rig:
     assert _loads(p)["dec-a"] == 1 and rig.trims == [1]
 
 
+def test_using_a_loaded_model_keeps_the_jobs_recognizer_loaded(rig: Rig) -> None:
+    p = rig.pool(host_mb=3000)
+    for kind, model_id in (("recognizer", "dec-a"), ("vad", "vad"), ("recognizer", "rec-b")):
+        p.expect([model_id])
+        p.load(kind, model_id)  # type: ignore[arg-type]
+        rig.tick()
+    with p.using("recognizer", "rec-b"):  # a guest holds it, so only dec-a could go
+        p.expect(["vad", "dec-a"])
+        p.load("vad", "vad")  # decodes in no room of its own: the job's recogniser makes it later
+        assert sorted(p.loaded_ids()) == ["dec-a", "rec-b", "vad"]
+
+
 def test_a_loaded_model_is_used_even_when_nothing_can_make_room(rig: Rig) -> None:
     p = rig.pool(host_mb=3000)
     p.expect(["dec-a"])
