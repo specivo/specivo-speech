@@ -10,7 +10,7 @@
 # model pool for the running job's models only). The CPU figures are measured by model
 # class (architecture and size) with int8 CTranslate2 or float32 torch on arm64, plus a margin
 # of about 10 %: `measured: true` on the model that was measured, `measured_as: <that id>` on
-# the others of its class. The CUDA figures are estimates (neither is set).
+# the others of its class. The CUDA figures are measured on an H100 with float16.
 
 models:
   # A Transformers checkpoint: `models install` converts it to CTranslate2 (int8 for
@@ -33,7 +33,7 @@ models:
       max_chunk_ms: 20000
       batching: true
     devices:
-      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 10000}
+      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 4850, decode_mb: 7100, measured: true}
       - {device: cpu, compute_types: [int8, float32], memory_mb: 2900, decode_mb: 10200, measured_as: whisper-large-v3}
     licence:
       code: MIT

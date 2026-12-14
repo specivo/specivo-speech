@@ -10,7 +10,9 @@
 # model pool for the running job's models only). The CPU figures are measured by model
 # class (architecture and size) with int8 CTranslate2 or float32 torch on arm64, plus a margin
 # of about 10 %: `measured: true` on the model that was measured, `measured_as: <that id>` on
-# the others of its class. The CUDA figures are estimates (neither is set).
+# the others of its class. The CUDA figures are measured on an H100: what torch keeps on the card
+# after the first run counts as loaded, so nothing is left to reserve for decoding. Those of the
+# 1B models are estimates (neither is set).
 
 # Forced aligners (WhisperX's wav2vec2 alignment): word timings for recognisers without
 # their own. One per language; the planner picks the one that covers the job's language.
@@ -25,7 +27,7 @@ models:
     languages: ["en"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cuda, compute_types: [float32], memory_mb: 1150, decode_mb: 0, measured: true}
       - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured: true}
     licence:
       code: BSD-2-Clause
@@ -50,7 +52,7 @@ models:
     languages: ["fr"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cuda, compute_types: [float32], memory_mb: 1150, decode_mb: 0, measured_as: wav2vec2-base-960h-en}
       - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured_as: wav2vec2-base-960h-en}
     licence:
       code: BSD-2-Clause
@@ -75,7 +77,7 @@ models:
     languages: ["de"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cuda, compute_types: [float32], memory_mb: 1150, decode_mb: 0, measured_as: wav2vec2-base-960h-en}
       - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured_as: wav2vec2-base-960h-en}
     licence:
       code: BSD-2-Clause
@@ -100,7 +102,7 @@ models:
     languages: ["es"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cuda, compute_types: [float32], memory_mb: 1150, decode_mb: 0, measured_as: wav2vec2-base-960h-en}
       - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured_as: wav2vec2-base-960h-en}
     licence:
       code: BSD-2-Clause
@@ -125,7 +127,7 @@ models:
     languages: ["it"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cuda, compute_types: [float32], memory_mb: 1150, decode_mb: 0, measured_as: wav2vec2-base-960h-en}
       - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured_as: wav2vec2-base-960h-en}
     licence:
       code: BSD-2-Clause
@@ -150,7 +152,7 @@ models:
     languages: ["ar"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -185,7 +187,7 @@ models:
     languages: ["ca"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -223,7 +225,7 @@ models:
     languages: ["cs"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -267,7 +269,7 @@ models:
     languages: ["da"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     # Experimental while its terms are not a licence this catalogue classifies.
     status: experimental
@@ -313,7 +315,7 @@ models:
     languages: ["el"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -348,7 +350,7 @@ models:
     languages: ["eu"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -386,7 +388,7 @@ models:
     languages: ["fa"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -421,7 +423,7 @@ models:
     languages: ["fi"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -459,7 +461,7 @@ models:
     languages: ["gl"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     # Apache-2.0: the model card (README.md at the pinned commit) declares `license: apache-2.0`
     # in its metadata block; the hub does not show it because a heading precedes the block.
@@ -499,7 +501,7 @@ models:
     languages: ["he"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     # No licence: neither the model card nor a licence file of the repository states one
     # (checked 2026-12-05). Experimental until the publisher states a licence.
@@ -546,7 +548,7 @@ models:
     languages: ["hi"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     # No licence: neither the model card nor a licence file of the repository states one
     # (checked 2026-12-05). Experimental until the publisher states a licence.
@@ -587,7 +589,7 @@ models:
     languages: ["hr"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     # No licence: neither the model card nor a licence file of the repository states one
     # (checked 2026-12-05). Experimental until the publisher states a licence.
@@ -625,7 +627,7 @@ models:
     languages: ["hu"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -660,7 +662,7 @@ models:
     languages: ["ja"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -695,7 +697,7 @@ models:
     languages: ["ka"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -733,7 +735,7 @@ models:
     languages: ["ko"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -768,7 +770,7 @@ models:
     languages: ["lv"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -806,7 +808,7 @@ models:
     languages: ["ml"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -844,7 +846,7 @@ models:
     languages: ["nl"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -970,7 +972,7 @@ models:
     languages: ["pl"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -1008,7 +1010,7 @@ models:
     languages: ["pt"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -1046,7 +1048,7 @@ models:
     languages: ["ro"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -1090,7 +1092,7 @@ models:
     languages: ["ru"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured: true}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured: true}
     licence:
       weights: Apache-2.0
@@ -1128,7 +1130,7 @@ models:
     languages: ["sk"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -1169,7 +1171,7 @@ models:
     languages: ["sl"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -1207,7 +1209,7 @@ models:
     languages: ["sv"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: CC0-1.0
@@ -1245,7 +1247,7 @@ models:
     languages: ["te"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -1283,7 +1285,7 @@ models:
     languages: ["th"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: CC-BY-SA-4.0
@@ -1321,7 +1323,7 @@ models:
     languages: ["tl"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -1362,7 +1364,7 @@ models:
     languages: ["tr"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: CC-BY-4.0
@@ -1403,7 +1405,7 @@ models:
     languages: ["uk"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -1447,7 +1449,7 @@ models:
     languages: ["ur"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0
@@ -1494,7 +1496,7 @@ models:
     languages: ["vi"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 1000}
+      - {device: cuda, compute_types: [float32], memory_mb: 1150, decode_mb: 0, measured_as: wav2vec2-base-960h-en}
       - {device: cpu, compute_types: [float32], memory_mb: 1150, decode_mb: 650, measured_as: wav2vec2-base-960h-en}
     licence:
       weights: CC-BY-NC-4.0
@@ -1538,7 +1540,7 @@ models:
     languages: ["zh"]
     capabilities: *aligner-capabilities
     devices:
-      - {device: cuda, compute_types: [float32], memory_mb: 2500}
+      - {device: cuda, compute_types: [float32], memory_mb: 2150, decode_mb: 0, measured_as: wav2vec2-large-xlsr-53-russian}
       - {device: cpu, compute_types: [float32], memory_mb: 1850, decode_mb: 900, measured_as: wav2vec2-large-xlsr-53-russian}
     licence:
       weights: Apache-2.0

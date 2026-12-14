@@ -283,7 +283,8 @@ model_unavailable`. Size each worker for the models it runs:
 
 The CPU figures are measured on an arm64 CPU (int8 CTranslate2, float32 torch); a Linux amd64
 image differs a little, so keep the margin and watch the container's peak memory once. The CUDA
-figures are estimates. Once you have measured a model on your hardware, correct its figures in a
+figures are measured on an H100, except for a few estimates
+([Models](models.md#the-catalogues-memory-figures)). Once you have measured a model on your hardware, correct its figures in a
 catalogue overlay (`MODELS_OVERLAY_DIR`, see
 [Models](models.md#adding-or-changing-models-the-overlay); restate `memory_mb` and `decode_mb`
 together) instead of raising the limits. How to measure:

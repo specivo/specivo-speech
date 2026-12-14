@@ -43,7 +43,7 @@ plus an optional overlay directory of the deployment (`MODELS_OVERLAY_DIR`). An 
   running job needs on top (`decode_mb`), and where those figures come from: `measured: true`
   when this model was measured on that device, `measured_as: <id>` (added in 0.3.0) when they
   copy the measurement of another model of the same architecture and size, neither for an
-  estimate (every CUDA figure today). GigaAM's `decode_mb` is for a batch of 4 and a daemon
+  estimate. GigaAM's `decode_mb` is for a batch of 4 and a daemon
   scales it with a larger `GIGAAM_BATCH_SIZE`;
 - its licence (code, weights, attribution), the licence class `use`, and its `status`
   (`experimental` since 0.3.0 for a model whose weights state no licence we could verify);

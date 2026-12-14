@@ -190,6 +190,19 @@ after `MODEL_IDLE_UNLOAD_SECS` or to make room for another, gives its memory on 
 stays until the daemon ends is the CUDA context of the process and its libraries, about 0.5 to
 0.8 GB: `nvidia-smi` shows it although no model is loaded.
 
+What fits 90 % of a card, calculated from the catalogue's figures, with the default Whisper batch
+of 16 and float16:
+
+| Card | A recogniser alone | Loaded together with a large aligner and the speaker model |
+|---|---|---|
+| 8 GB | `whisper-large-v3-turbo` and smaller | `whisper-base` |
+| 12 GB | also `whisper-large-v3` | `whisper-medium` |
+| 16 GB | also `whisper-th-large-v3-combined` | `whisper-large-v3-turbo` |
+| 20 GB and more | all | all |
+
+A job may ask for more than fits together: the daemon then unloads one model to load the next, which
+costs loading time in every job. A smaller `WHISPER_BATCH_SIZE` needs less memory to decode.
+
 ## What's next
 
 - [The data directory](data-directory.md)
