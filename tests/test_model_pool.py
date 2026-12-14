@@ -206,6 +206,32 @@ def test_a_load_leaves_room_for_the_decode_working_memory_of_the_job(rig: Rig) -
     assert p.used_mb() == 1000, "only the loaded memory is counted as used"
 
 
+def test_a_loaded_model_gets_its_decode_memory_back_before_it_is_used_again(rig: Rig) -> None:
+    p = rig.pool(host_mb=3000)
+    for job in (["dec-a"], ["rec-b", "align-en"]):  # the second fills what dec-a decoded in
+        p.expect(job)
+        for model_id in job:
+            p.load("aligner" if model_id.startswith("align") else "recognizer", model_id)
+            rig.tick()
+    assert sorted(p.loaded_ids()) == ["align-en", "dec-a", "rec-b"]
+    rig.trims.clear()
+
+    p.expect(["dec-a"])
+    p.load("recognizer", "dec-a")
+
+    assert "dec-a" in p.loaded_ids() and p.used_mb() + 1500 <= 3000
+    assert _loads(p)["dec-a"] == 1 and rig.trims == [1]
+
+
+def test_a_loaded_model_is_used_even_when_nothing_can_make_room(rig: Rig) -> None:
+    p = rig.pool(host_mb=3000)
+    p.expect(["dec-a"])
+    p.load("recognizer", "dec-a")
+    p.budget = Budget(1200)  # less than it needs to decode, and nothing else is loaded
+    p.load("recognizer", "dec-a")
+    assert p.loaded_ids() == ["dec-a"]
+
+
 def test_decode_memory_of_models_outside_the_job_is_not_reserved(rig: Rig) -> None:
     p = rig.pool(host_mb=3000)
     p.load("recognizer", "dec-a")  # outside the job below

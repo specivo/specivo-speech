@@ -10,7 +10,9 @@
 # model pool for the running job's models only). The CPU figures are measured by model
 # class (architecture and size) with int8 CTranslate2 or float32 torch on arm64, plus a margin
 # of about 10 %: `measured: true` on the model that was measured, `measured_as: <that id>` on
-# the others of its class. The CUDA figures are measured on an H100 with float16.
+# the others of its class. The CUDA figures are measured on an H100 with float16;
+# base, small and medium were measured on English and have an allowance for languages that need
+# more tokens, calculated from large-v3's use on Thai.
 
 x-whisper-languages: &whisper-languages ["af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da", "de", "el", "en", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl", "gu", "ha", "haw", "he", "hi", "hr", "ht", "hu", "hy", "id", "is", "it", "ja", "jw", "ka", "kk", "km", "kn", "ko", "la", "lb", "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl", "nn", "no", "oc", "pa", "pl", "ps", "pt", "ro", "ru", "sa", "sd", "si", "sk", "sl", "sn", "so", "sq", "sr", "su", "sv", "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz", "vi", "yi", "yo", "zh"]
 x-whisper-v3-languages: &whisper-v3-languages ["af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs", "cy", "da", "de", "el", "en", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl", "gu", "ha", "haw", "he", "hi", "hr", "ht", "hu", "hy", "id", "is", "it", "ja", "jw", "ka", "kk", "km", "kn", "ko", "la", "lb", "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl", "nn", "no", "oc", "pa", "pl", "ps", "pt", "ro", "ru", "sa", "sd", "si", "sk", "sl", "sn", "so", "sq", "sr", "su", "sv", "sw", "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz", "vi", "yi", "yo", "zh", "yue"]
@@ -40,7 +42,7 @@ models:
     tier: fast
     capabilities: *whisper-realtime-capabilities
     devices:
-      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 950, decode_mb: 600, measured: true}
+      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 950, decode_mb: 750, measured: true}
       - {device: cpu, compute_types: [int8, float32], memory_mb: 650, decode_mb: 5000, measured: true}
     licence: *whisper-licence
     artifacts:
@@ -70,7 +72,7 @@ models:
     tier: fast
     capabilities: *whisper-realtime-capabilities
     devices:
-      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 1450, decode_mb: 2100, measured: true}
+      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 1450, decode_mb: 2550, measured: true}
       - {device: cpu, compute_types: [int8, float32], memory_mb: 1150, decode_mb: 8400, measured: true}
     licence: *whisper-licence
     artifacts:
@@ -100,7 +102,7 @@ models:
     tier: balanced
     capabilities: *whisper-capabilities
     devices:
-      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 2800, decode_mb: 3100, measured: true}
+      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 2850, decode_mb: 4300, measured: true}
       - {device: cpu, compute_types: [int8, float32], memory_mb: 1950, decode_mb: 8900, measured: true}
     licence: *whisper-licence
     artifacts:
@@ -130,7 +132,7 @@ models:
     tier: balanced
     capabilities: *whisper-capabilities
     devices:
-      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 3000, decode_mb: 3550, measured: true}
+      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 3050, decode_mb: 3550, measured: true}
       - {device: cpu, compute_types: [int8, float32], memory_mb: 2050, decode_mb: 8700, measured: true}
     licence: *whisper-licence
     artifacts:
@@ -163,7 +165,7 @@ models:
     tier: accurate
     capabilities: *whisper-capabilities
     devices:
-      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 4850, decode_mb: 5350, measured: true}
+      - {device: cuda, compute_types: [float16, int8_float16, int8], memory_mb: 4850, decode_mb: 7350, measured: true}
       - {device: cpu, compute_types: [int8, float32], memory_mb: 2900, decode_mb: 10200, measured: true}
     licence: *whisper-licence
     artifacts:

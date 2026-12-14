@@ -196,8 +196,8 @@ of 16 and float16:
 | Card | A recogniser alone | Loaded together with a large aligner and the speaker model |
 |---|---|---|
 | 8 GB | `whisper-large-v3-turbo` and smaller | `whisper-base` |
-| 12 GB | also `whisper-large-v3` | `whisper-medium` |
-| 16 GB | also `whisper-th-large-v3-combined` | `whisper-large-v3-turbo` |
+| 12 GB | the same; the two large-v3 models with `WHISPER_BATCH_SIZE=12` | `whisper-small` |
+| 16 GB | all | `whisper-large-v3-turbo` and smaller |
 | 20 GB and more | all | all |
 
 A job may ask for more than fits together: the daemon then unloads one model to load the next, which

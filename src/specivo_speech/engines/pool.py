@@ -7,7 +7,7 @@ it again. What stays loaded is decided by:
 
 - **The budget.** Each loaded model counts its catalogue ``memory_mb`` (what it holds
   after loading: weights and runtime) for the device it loads on (the deployment overlay
-  corrects an estimate). On top of that, a load leaves room for the decode working
+  corrects an estimate). On top of that, every use leaves room for the decode working
   memory (``decode_mb``) of the running job: the largest one among the job's models,
   never summed (a job's stages run one after the other), and only the job's models, not
   the others kept loaded. Models on the CPU or Apple's MPS count
@@ -537,8 +537,14 @@ class ModelPool:
 
     def _ensure(self, slot: _Slot, *, guest: bool = False) -> None:
         with self._lock:
+            evictions = self.stats.evictions.total()
             if not slot.loaded:
                 self._make_room(slot, guest=guest)
+            elif not guest:  # loaded for an earlier job: others may have filled its decode room since
+                self._evict_until(slot, self._decode_reserve(slot))
+            if self.stats.evictions.total() > evictions:
+                memory.trim_process_memory()
+            if not slot.loaded:
                 self._load(slot)
             self._use(slot)
 
@@ -630,27 +636,29 @@ class ModelPool:
         whatever the budget needs. Raises ``ModelDoesNotFit`` when unloading every model
         that may go is not enough; then nothing is unloaded."""
         self._check_room(slot, guest)
-        evicted = False
         if slot.kind == "aligner":
             while self._count_loaded("aligner") >= max(self.aligners_kept, 1):
                 victim = self._victim(slot, kind="aligner")
                 if victim is None:
                     break
                 self._evict(victim, slot, "aligners kept")
-                evicted = True
-        budget = self._budget(slot.domain)
         reserve = self._decode_reserve(slot, guest=guest)
-        while budget is not None and self.used_mb(slot.domain) + slot.need_mb + reserve > budget:
+        if not self._evict_until(slot, slot.need_mb + reserve, guest=guest):
+            raise ModelDoesNotFit(
+                f"{slot.entry.id} needs {slot.need_mb} MB and {reserve} MB to decode; the {slot.domain} budget is "
+                f"{self._budget(slot.domain)} MB and {self.used_mb(slot.domain)} MB are held by models that stay"
+            )
+
+    def _evict_until(self, slot: _Slot, extra_mb: int, *, guest: bool = False) -> bool:
+        """Unload models, never ``slot``, until ``extra_mb`` more fit its budget; False when
+        they do not fit and no other model may go."""
+        budget = self._budget(slot.domain)
+        while budget is not None and self.used_mb(slot.domain) + extra_mb > budget:
             victim = self._victim(slot, domain=slot.domain, guest=guest)
             if victim is None:
-                raise ModelDoesNotFit(
-                    f"{slot.entry.id} needs {slot.need_mb} MB and {reserve} MB to decode; the {slot.domain} "
-                    f"budget is {budget} MB and {self.used_mb(slot.domain)} MB are held by models that stay"
-                )
+                return False
             self._evict(victim, slot, "memory budget")
-            evicted = True
-        if evicted:
-            memory.trim_process_memory()
+        return True
 
     def _check_room(self, slot: _Slot, guest: bool) -> None:
         """Raise ``ModelDoesNotFit`` when ``slot`` would not fit even with every model that

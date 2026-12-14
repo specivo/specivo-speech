@@ -296,18 +296,23 @@ with the same margin:
 
 | Model class | Loaded | Decode |
 |---|---|---|
-| `whisper-base` | 950 | 600 |
-| `whisper-small` | 1450 | 2100 |
-| `whisper-medium` | 2800 | 3100 |
-| `whisper-large-v3-turbo` | 3000 | 3550 |
-| `whisper-large-v3` | 4850 | 5350 |
-| `whisper-th-large-v3-combined` | 4850 | 7100 |
+| `whisper-base` | 950 | 750 |
+| `whisper-small` | 1450 | 2550 |
+| `whisper-medium` | 2850 | 4300 |
+| `whisper-large-v3-turbo` | 3050 | 3550 |
+| `whisper-large-v3` | 4850 | 7350 |
+| `whisper-th-large-v3-combined` | 4850 | 7350 |
 | `pyannote-community-1` | 2450 | 0 |
 | base wav2vec2 aligner | 1150 | 0 |
 | large and XLS-R 300M aligners | 2150 | 0 |
 
+Whisper's decode memory also depends on the language: Thai needs more tokens than English for the
+same speech, and large-v3 took about 1.8 GB more for it. The figures of large-v3 and the Thai model
+are for Thai; base, small and medium were measured on English and carry a calculated allowance.
+
 The aligners and pyannote keep their working memory on the card until they are unloaded, so it
-counts as loaded. GigaAM (2000), the voice activity model (50) and the 1B aligners (5000) are
+counts as loaded. Their figures leave out the CUDA context, which a Whisper model on the same card
+already counts: add about 0.5 GB when none shares it. GigaAM (2000), the voice activity model (50) and the 1B aligners (5000) are
 estimates on CUDA. [The GPU machine](gpu-machine.md#memory-on-the-gpu-machine) says what fits which
 card.
 

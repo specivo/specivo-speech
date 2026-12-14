@@ -71,4 +71,5 @@ over the loaded model). The catalogue's `memory_mb` is `after_load_mb` plus a ma
   `decode_mb` is the highest reading above that. For a torch model that shares its process with a
   Whisper model, take off the CUDA context (about 530 MB), which Whisper's figure already has. The
   catalogue's figures come from an H100 with float16 and Whisper's default batch of 16, on up to
-  ten minutes of speech (pyannote: an hour), plus about 10 %.
+  ten minutes of speech (pyannote: an hour), plus about 10 %. Measure a Whisper model on a language
+  with many tokens per second of speech, such as Thai: English alone gives too low a figure.

@@ -86,12 +86,12 @@ A rule whose model no running worker has is passed over. Pins (`models.recogniti
 | Id | Languages | Tier | Size | Memory (loaded + decode) | Weights licence | Use |
 |---|---|---|---|---|---|---|
 | `gigaam-v4-ctc` | ru | balanced | 472 MB | cuda 2.0 GB, cpu 1.45 GB + 0.95 GB decode (measured) | MIT | commercial |
-| `whisper-th-large-v3-combined` | th | accurate | 3.22 GB | cuda 4.85 GB + 7.1 GB decode (measured), cpu 2.9 GB + 10.2 GB decode (measured as large-v3) | Apache-2.0 | commercial |
-| `whisper-base` | 99 languages | fast | 148 MB | cuda 0.95 GB + 0.6 GB decode (measured), cpu 0.65 GB + 5.0 GB decode (measured) | MIT | commercial |
-| `whisper-small` | 99 languages | fast | 486 MB | cuda 1.45 GB + 2.1 GB decode (measured), cpu 1.15 GB + 8.4 GB decode (measured) | MIT | commercial |
-| `whisper-medium` | 99 languages | balanced | 1.53 GB | cuda 2.8 GB + 3.1 GB decode (measured), cpu 1.95 GB + 8.9 GB decode (measured) | MIT | commercial |
-| `whisper-large-v3-turbo` | 100 languages | balanced | 1.62 GB | cuda 3.0 GB + 3.55 GB decode (measured), cpu 2.05 GB + 8.7 GB decode (measured) | MIT | commercial |
-| `whisper-large-v3` | 100 languages | accurate | 3.09 GB | cuda 4.85 GB + 5.35 GB decode (measured), cpu 2.9 GB + 10.2 GB decode (measured) | MIT | commercial |
+| `whisper-th-large-v3-combined` | th | accurate | 3.22 GB | cuda 4.85 GB + 7.35 GB decode (measured), cpu 2.9 GB + 10.2 GB decode (measured as large-v3) | Apache-2.0 | commercial |
+| `whisper-base` | 99 languages | fast | 148 MB | cuda 0.95 GB + 0.75 GB decode (measured), cpu 0.65 GB + 5.0 GB decode (measured) | MIT | commercial |
+| `whisper-small` | 99 languages | fast | 486 MB | cuda 1.45 GB + 2.55 GB decode (measured), cpu 1.15 GB + 8.4 GB decode (measured) | MIT | commercial |
+| `whisper-medium` | 99 languages | balanced | 1.53 GB | cuda 2.85 GB + 4.3 GB decode (measured), cpu 1.95 GB + 8.9 GB decode (measured) | MIT | commercial |
+| `whisper-large-v3-turbo` | 100 languages | balanced | 1.62 GB | cuda 3.05 GB + 3.55 GB decode (measured), cpu 2.05 GB + 8.7 GB decode (measured) | MIT | commercial |
+| `whisper-large-v3` | 100 languages | accurate | 3.09 GB | cuda 4.85 GB + 7.35 GB decode (measured), cpu 2.9 GB + 10.2 GB decode (measured) | MIT | commercial |
 
 ### Voice activity
 
